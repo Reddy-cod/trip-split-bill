@@ -1,17 +1,19 @@
 /* ==========================================================================
-   TripSplit Matrix — Client-Side Bill Splitting Engine
+   TripSplit Matrix v3 — Client-Side Engine + Cross-Device Cloud Sync
    - Integer minor units (paise/cents) prevent floating-point drift.
    - Equal split distributes remainder units across included people so
      sum(shares) always equals the column bill total exactly.
-   - Custom split allows per-person exact amounts and checks against optional
-     bill total if entered.
-   - Unchecking a person excludes them completely from that column.
+   - Optional Firebase Realtime Database REST + EventSource sync keeps edits
+     updated across your laptop and phone with zero build tools or backend.
+   - Falls back cleanly to localStorage when offline or in local-only mode.
    ========================================================================== */
 
 (function () {
   "use strict";
 
   const STORAGE_KEY = "tripsplit_matrix_v1";
+  const CLOUD_OVERRIDE_KEY = "tripsplit_cloud_cfg_v1";
+  const CLIENT_ID = `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   // -------- Utilities --------
   const uid = (prefix) =>
@@ -50,13 +52,39 @@
 
   const csvCell = (val) => {
     let s = String(val ?? "");
-    // Guard against spreadsheet formula injection while leaving numeric values untouched
     const isPlainNumber = /^-?\d+(\.\d+)?$/.test(s);
     if (!isPlainNumber && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return `"${s.replace(/"/g, '""')}"`;
   };
 
-  // UTF-8 safe base64 helpers for shareable URL hash
+  const sanitizeKey = (raw, fallback = "default") => {
+    const cleaned = String(raw || "")
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 60);
+    return cleaned.length >= 2 ? cleaned : fallback;
+  };
+
+  const normalizeDbUrl = (raw) => {
+    let url = String(raw || "").trim();
+    if (!url) return "";
+    url = url.replace(/\/+$/, "");
+    // Remove accidental trailing .json if pasted from console
+    url = url.replace(/\.json$/i, "");
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+        return "";
+      }
+      return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+    } catch (_) {
+      return "";
+    }
+  };
+
+  // UTF-8 safe base64 helpers for legacy/local shareable URL hash
   const encodeTripToHash = (trip) => {
     const json = JSON.stringify(trip);
     const bytes = new TextEncoder().encode(json);
@@ -92,7 +120,7 @@
           id: "e_bus",
           name: "Bus to Bangalore",
           mode: "equal",
-          totalPaise: 240000, // ₹2,400.00 split among 3 (Sneha came by car)
+          totalPaise: 240000,
           paidBy: p1.id,
           included: {
             [p1.id]: true,
@@ -106,7 +134,7 @@
           id: "e_food",
           name: "Food",
           mode: "custom",
-          totalPaise: 112000, // ₹1,120.00 receipt total; Kiran skipped food
+          totalPaise: 112000,
           paidBy: p2.id,
           included: {
             [p1.id]: true,
@@ -115,17 +143,17 @@
             [p4.id]: true,
           },
           customPaise: {
-            [p1.id]: 42000, // ₹420
-            [p2.id]: 32000, // ₹320
+            [p1.id]: 42000,
+            [p2.id]: 32000,
             [p3.id]: 0,
-            [p4.id]: 38000, // ₹380
+            [p4.id]: 38000,
           },
         },
         {
           id: "e_hotel",
           name: "Hotel Stay",
           mode: "equal",
-          totalPaise: 400000, // ₹4,000.00 split equally among all 4
+          totalPaise: 400000,
           paidBy: p3.id,
           included: {
             [p1.id]: true,
@@ -139,9 +167,9 @@
     };
   }
 
-  function createEmptyTrip(name = "New Trip", currency = "₹") {
+  function createEmptyTrip(name = "New Trip", currency = "₹", fixedId = "") {
     return {
-      id: uid("trip"),
+      id: fixedId || uid("trip"),
       name,
       currency,
       people: [
@@ -162,14 +190,26 @@
     };
   }
 
-  // Ensure every expense has boolean flags for all people (default true)
+  // Guards against missing arrays/objects (Firebase RTDB strips empty {} and [])
   function normalizeTrip(trip) {
+    if (!trip || typeof trip !== "object") trip = createEmptyTrip();
+    trip.id = typeof trip.id === "string" && trip.id ? trip.id : uid("trip");
     trip.currency = trip.currency || "₹";
-    trip.name = trip.name || "Untitled Trip";
-    trip.people = Array.isArray(trip.people) ? trip.people : [];
-    trip.expenses = Array.isArray(trip.expenses) ? trip.expenses : [];
+    trip.name = typeof trip.name === "string" && trip.name.trim() ? trip.name : "Untitled Trip";
+    trip.people = Array.isArray(trip.people)
+      ? trip.people.filter(Boolean)
+      : trip.people && typeof trip.people === "object"
+        ? Object.values(trip.people).filter(Boolean)
+        : [];
+    trip.expenses = Array.isArray(trip.expenses)
+      ? trip.expenses.filter(Boolean)
+      : trip.expenses && typeof trip.expenses === "object"
+        ? Object.values(trip.expenses).filter(Boolean)
+        : [];
 
     trip.expenses.forEach((exp) => {
+      exp.id = typeof exp.id === "string" && exp.id ? exp.id : uid("e");
+      exp.name = typeof exp.name === "string" ? exp.name : "Expense";
       exp.mode = exp.mode === "custom" ? "custom" : "equal";
       exp.totalPaise = Number.isInteger(exp.totalPaise) && exp.totalPaise >= 0 ? exp.totalPaise : 0;
       exp.paidBy = trip.people.some((p) => p.id === exp.paidBy) ? exp.paidBy : "";
@@ -187,30 +227,142 @@
     return trip;
   }
 
-  // -------- State & Persistence --------
+  function normalizeWorkspace(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const rawTrips = Array.isArray(raw.trips)
+      ? raw.trips
+      : raw.trips && typeof raw.trips === "object"
+        ? Object.values(raw.trips)
+        : [];
+    const trips = rawTrips.filter(Boolean).map(normalizeTrip);
+    if (trips.length === 0) return null;
+    const activeTripId = trips.some((t) => t.id === raw.activeTripId)
+      ? raw.activeTripId
+      : trips[0].id;
+    return {
+      activeTripId,
+      trips,
+      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+      updatedBy: typeof raw.updatedBy === "string" ? raw.updatedBy : "",
+    };
+  }
+
+  // -------- State & Cloud Configuration --------
   let state = {
     activeTripId: "",
     trips: [],
+    updatedAt: 0,
   };
 
-  function loadState() {
-    // Check URL hash first for shared trip links
+  const urlParams = new URLSearchParams(window.location.search);
+  const rawRoomParam = urlParams.get("trip");
+  const ROOM_TRIP_ID = rawRoomParam ? sanitizeKey(rawRoomParam, "") : "";
+
+  const cloud = {
+    dbUrl: "",
+    workspaceId: "default",
+    source: "none", // "config" | "browser" | "none"
+    enabled: false,
+    eventSource: null,
+    pushTimer: null,
+    isPushing: false,
+    hasPendingPush: false,
+    pendingRemote: null,
+    lastStatus: "local",
+    lastError: "",
+  };
+
+  function resolveCloudConfig() {
+    const fileCfg = window.TRIPSPLIT_CONFIG || {};
+    const fileUrl = normalizeDbUrl(fileCfg.firebaseDatabaseUrl);
+    if (fileUrl) {
+      cloud.dbUrl = fileUrl;
+      cloud.workspaceId = sanitizeKey(fileCfg.workspaceId, "default");
+      cloud.source = "config";
+      cloud.enabled = true;
+      return;
+    }
+
+    try {
+      const browserCfg = JSON.parse(localStorage.getItem(CLOUD_OVERRIDE_KEY) || "null");
+      const browserUrl = browserCfg ? normalizeDbUrl(browserCfg.firebaseDatabaseUrl) : "";
+      if (browserUrl) {
+        cloud.dbUrl = browserUrl;
+        cloud.workspaceId = sanitizeKey(browserCfg.workspaceId, "default");
+        cloud.source = "browser";
+        cloud.enabled = true;
+        return;
+      }
+    } catch (_) {
+      // ignore
+    }
+
+    cloud.dbUrl = "";
+    cloud.workspaceId = sanitizeKey(fileCfg.workspaceId, "default");
+    cloud.source = "none";
+    cloud.enabled = false;
+  }
+
+  function cloudEndpointUrl() {
+    if (!cloud.enabled) return "";
+    if (ROOM_TRIP_ID) {
+      return `${cloud.dbUrl}/trips/${encodeURIComponent(ROOM_TRIP_ID)}.json`;
+    }
+    return `${cloud.dbUrl}/workspaces/${encodeURIComponent(cloud.workspaceId)}.json`;
+  }
+
+  function setSyncBadge(kind, text, title) {
+    cloud.lastStatus = kind;
+    const badge = document.getElementById("saveIndicator");
+    if (!badge) return;
+    badge.className = `save-badge is-${kind}`;
+    badge.textContent = text;
+    if (title) badge.title = title;
+  }
+
+  function updateCloudChrome() {
+    const syncBtn = document.getElementById("syncNowBtn");
+    const footerNote = document.getElementById("footerStorageNote");
+    const roomBanner = document.getElementById("roomBanner");
+    const switcherWrap = document.getElementById("tripSwitcherWrap");
+
+    if (ROOM_TRIP_ID) {
+      roomBanner.classList.remove("hidden");
+      switcherWrap.classList.add("hidden");
+    } else {
+      roomBanner.classList.add("hidden");
+      switcherWrap.classList.remove("hidden");
+    }
+
+    if (cloud.enabled) {
+      syncBtn.classList.remove("hidden");
+      footerNote.innerHTML = ROOM_TRIP_ID
+        ? `Live-synced to cloud for trip room <code>${escapeHtml(ROOM_TRIP_ID)}</code> (with local offline cache).`
+        : `Live-synced to cloud workspace <code>${escapeHtml(cloud.workspaceId)}</code> (with local offline cache). Any laptop or phone opening this link gets the latest saved trips.`;
+    } else {
+      syncBtn.classList.add("hidden");
+      footerNote.innerHTML = `Data is currently saved only in this browser (<code>localStorage</code>). Click <strong>Cloud Sync</strong> or set <code>config.js</code> to sync across your laptop and phone.`;
+    }
+  }
+
+  // -------- Local Storage --------
+  function loadLocalState() {
+    // Check legacy hash share link first
     if (window.location.hash && window.location.hash.startsWith("#trip=")) {
       try {
         const raw = window.location.hash.slice(6);
         const shared = normalizeTrip(decodeTripFromHash(raw));
         shared.id = uid("trip");
         try {
-          const existing = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-          if (existing && Array.isArray(existing.trips)) {
-            state.trips = existing.trips.map(normalizeTrip);
-          }
+          const existing = normalizeWorkspace(JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"));
+          if (existing) state.trips = existing.trips;
         } catch (_) {
           // ignore
         }
         state.trips.unshift(shared);
         state.activeTripId = shared.id;
-        saveState(true);
+        state.updatedAt = Date.now();
+        saveLocalImmediate();
         history.replaceState(null, "", window.location.pathname + window.location.search);
         setTimeout(() => showToast(`Loaded shared trip: "${shared.name}"`), 200);
         return;
@@ -220,47 +372,299 @@
     }
 
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      if (saved && Array.isArray(saved.trips) && saved.trips.length > 0) {
-        state.trips = saved.trips.map(normalizeTrip);
-        state.activeTripId = state.trips.some((t) => t.id === saved.activeTripId)
-          ? saved.activeTripId
-          : state.trips[0].id;
+      const saved = normalizeWorkspace(JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"));
+      if (saved) {
+        state = saved;
         return;
       }
     } catch (_) {
-      // fall through to sample trip
+      // fall through
     }
 
-    const sample = normalizeTrip(createSampleTrip());
-    state.trips = [sample];
-    state.activeTripId = sample.id;
-    saveState(true);
+    const sample = ROOM_TRIP_ID
+      ? normalizeTrip(createEmptyTrip("Shared Trip", "₹", ROOM_TRIP_ID))
+      : normalizeTrip(createSampleTrip());
+    state = {
+      activeTripId: sample.id,
+      trips: [sample],
+      updatedAt: 0,
+    };
+    saveLocalImmediate();
   }
 
-  let saveTimer = null;
-  function saveState(immediate = false) {
-    const commit = () => {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        const badge = document.getElementById("saveIndicator");
-        if (badge) {
-          badge.textContent = "Saved";
-          badge.title = `Saved locally at ${new Date().toLocaleTimeString()}`;
-        }
-      } catch (_) {
-        const badge = document.getElementById("saveIndicator");
-        if (badge) badge.textContent = "Storage full";
+  function saveLocalImmediate() {
+    if (ROOM_TRIP_ID) return; // Don't overwrite the user's main local trip list with a single shared room
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (_) {
+      setSyncBadge("error", "Storage full", "Browser localStorage is full");
+    }
+  }
+
+  let localSaveTimer = null;
+  function saveState({ immediate = false, skipCloud = false } = {}) {
+    if (!skipCloud) {
+      state.updatedAt = Date.now();
+      cloud.hasPendingPush = cloud.enabled;
+    }
+
+    const commitLocal = () => {
+      saveLocalImmediate();
+      if (!cloud.enabled) {
+        setSyncBadge("local", "Saved locally", `Saved in this browser at ${new Date().toLocaleTimeString()}`);
       }
     };
+
     if (immediate) {
-      commit();
+      commitLocal();
+    } else {
+      if (!cloud.enabled) setSyncBadge("syncing", "Saving…");
+      clearTimeout(localSaveTimer);
+      localSaveTimer = setTimeout(commitLocal, 150);
+    }
+
+    if (cloud.enabled && !skipCloud) {
+      setSyncBadge("syncing", "Syncing…", "Waiting to save edits to cloud");
+      scheduleCloudPush(immediate ? 0 : 450);
+    }
+  }
+
+  // -------- Cloud Sync Engine (Firebase RTDB REST + EventSource SSE) --------
+  function buildCloudPayload() {
+    if (ROOM_TRIP_ID) {
+      const trip = activeTrip();
+      return {
+        ...trip,
+        id: ROOM_TRIP_ID,
+        updatedAt: state.updatedAt || Date.now(),
+        updatedBy: CLIENT_ID,
+      };
+    }
+    return {
+      activeTripId: state.activeTripId,
+      trips: state.trips,
+      updatedAt: state.updatedAt || Date.now(),
+      updatedBy: CLIENT_ID,
+    };
+  }
+
+  function scheduleCloudPush(delayMs = 450) {
+    if (!cloud.enabled) return;
+    clearTimeout(cloud.pushTimer);
+    if (delayMs === 0) {
+      pushToCloud();
+    } else {
+      cloud.pushTimer = setTimeout(pushToCloud, delayMs);
+    }
+  }
+
+  async function pushToCloud({ silent = false } = {}) {
+    if (!cloud.enabled) return false;
+    if (cloud.isPushing) {
+      cloud.hasPendingPush = true;
+      return false;
+    }
+
+    const url = cloudEndpointUrl();
+    const payload = buildCloudPayload();
+    cloud.isPushing = true;
+    cloud.hasPendingPush = false;
+    setSyncBadge("syncing", "Syncing…", "Saving changes to cloud database");
+
+    try {
+      const res = await fetch(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})`);
+      }
+      cloud.lastError = "";
+      state.updatedAt = payload.updatedAt;
+      saveLocalImmediate();
+      setSyncBadge(
+        "cloud",
+        "Synced",
+        `Synced to cloud at ${new Date().toLocaleTimeString()}`
+      );
+      if (!silent) showToast("Saved & synced across devices");
+      return true;
+    } catch (err) {
+      cloud.hasPendingPush = true;
+      cloud.lastError = err && err.message ? err.message : "Network error";
+      const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setSyncBadge(
+        isOffline ? "offline" : "error",
+        isOffline ? "Offline (local)" : "Sync error",
+        `Could not reach cloud: ${cloud.lastError}`
+      );
+      if (!silent) showToast(`Sync failed: ${cloud.lastError}`);
+      return false;
+    } finally {
+      cloud.isPushing = false;
+      if (cloud.hasPendingPush && navigator.onLine !== false && !cloud.lastError) {
+        scheduleCloudPush(400);
+      }
+    }
+  }
+
+  function isMatrixFieldFocused() {
+    const active = document.activeElement;
+    if (!active) return false;
+    if (active.id === "tripNameInput") return true;
+    return Boolean(
+      active.closest &&
+        active.closest("#splitMatrix") &&
+        (active.tagName === "INPUT" || active.tagName === "SELECT" || active.tagName === "TEXTAREA")
+    );
+  }
+
+  function applyRemoteData(rawData, { forceSwitchTrip = false, fromBoot = false } = {}) {
+    if (!rawData || typeof rawData !== "object") return false;
+    if (!fromBoot && rawData.updatedBy === CLIENT_ID) return false;
+
+    const remoteUpdatedAt = Number.isFinite(rawData.updatedAt) ? rawData.updatedAt : 0;
+    if (!fromBoot && !forceSwitchTrip && remoteUpdatedAt > 0 && remoteUpdatedAt < state.updatedAt) {
+      return false;
+    }
+
+    if (cloud.hasPendingPush && !fromBoot) {
+      // Preserve unsaved local edits while offline
+      return false;
+    }
+
+    if (!fromBoot && isMatrixFieldFocused()) {
+      cloud.pendingRemote = rawData;
+      return false;
+    }
+
+    if (ROOM_TRIP_ID) {
+      const trip = normalizeTrip({ ...rawData, id: ROOM_TRIP_ID });
+      state = {
+        activeTripId: ROOM_TRIP_ID,
+        trips: [trip],
+        updatedAt: remoteUpdatedAt || Date.now(),
+      };
+    } else {
+      const ws = normalizeWorkspace(rawData);
+      if (!ws) return false;
+      const prevActive = state.activeTripId;
+      const keepLocalActive =
+        !forceSwitchTrip && !fromBoot && ws.trips.some((t) => t.id === prevActive);
+      state = {
+        activeTripId: keepLocalActive ? prevActive : ws.activeTripId,
+        trips: ws.trips,
+        updatedAt: ws.updatedAt || Date.now(),
+      };
+      saveLocalImmediate();
+    }
+
+    renderTripSelector();
+    renderMatrixFull();
+    setSyncBadge("cloud", "Synced", `Updated from cloud at ${new Date().toLocaleTimeString()}`);
+    return true;
+  }
+
+  async function pullFromCloud({ fromBoot = false, forceSwitchTrip = false, seedIfEmpty = true } = {}) {
+    if (!cloud.enabled) return false;
+    const url = cloudEndpointUrl();
+    setSyncBadge("syncing", fromBoot ? "Loading…" : "Checking…", "Fetching latest saved data from cloud");
+
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})`);
+      }
+      const data = await res.json();
+      cloud.lastError = "";
+
+      if (data === null) {
+        // Brand-new empty cloud path — seed it with current local state
+        if (seedIfEmpty) {
+          return await pushToCloud({ silent: true });
+        }
+        setSyncBadge("cloud", "Synced", "Connected to cloud (empty path)");
+        return true;
+      }
+
+      const applied = applyRemoteData(data, { forceSwitchTrip, fromBoot });
+      if (applied || (!cloud.hasPendingPush && !cloud.pendingRemote)) {
+        setSyncBadge("cloud", "Synced", `Synced with cloud at ${new Date().toLocaleTimeString()}`);
+      }
+      return true;
+    } catch (err) {
+      cloud.lastError = err && err.message ? err.message : "Network error";
+      const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+      setSyncBadge(
+        isOffline ? "offline" : "error",
+        isOffline ? "Offline (local)" : "Sync error",
+        `Could not reach cloud: ${cloud.lastError}`
+      );
+      return false;
+    }
+  }
+
+  function disconnectRealtimeStream() {
+    if (cloud.eventSource) {
+      cloud.eventSource.close();
+      cloud.eventSource = null;
+    }
+  }
+
+  function connectRealtimeStream() {
+    disconnectRealtimeStream();
+    if (!cloud.enabled || typeof EventSource === "undefined") return;
+
+    try {
+      const es = new EventSource(cloudEndpointUrl());
+      cloud.eventSource = es;
+
+      const handleEvent = (ev) => {
+        if (!ev || !ev.data) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          if (!msg) return;
+          if (msg.path === "/") {
+            if (msg.data && typeof msg.data === "object") {
+              applyRemoteData(msg.data);
+            }
+          } else {
+            // Partial update on a sub-path — fetch full object safely
+            pullFromCloud({ fromBoot: false, seedIfEmpty: false });
+          }
+        } catch (_) {
+          // ignore malformed keep-alive payloads
+        }
+      };
+
+      es.addEventListener("put", handleEvent);
+      es.addEventListener("patch", handleEvent);
+      es.onerror = () => {
+        // EventSource auto-reconnects; reflect warning only if offline
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          setSyncBadge("offline", "Offline (local)", "Waiting for internet connection");
+        }
+      };
+    } catch (_) {
+      // Fallback relies on manual/focus pull
+    }
+  }
+
+  async function initCloudSync({ isInitialBoot = false } = {}) {
+    updateCloudChrome();
+    if (!cloud.enabled) {
+      disconnectRealtimeStream();
+      setSyncBadge("local", "Local only", "Saved only in this browser");
       return;
     }
-    const badge = document.getElementById("saveIndicator");
-    if (badge) badge.textContent = "Saving…";
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(commit, 150);
+
+    await pullFromCloud({
+      fromBoot: isInitialBoot,
+      forceSwitchTrip: isInitialBoot,
+      seedIfEmpty: true,
+    });
+    connectRealtimeStream();
   }
 
   function activeTrip() {
@@ -279,15 +683,15 @@
     const columnResults = {};
     let grandTotalPaise = 0;
     let totalPaidPaise = 0;
-    let unassignedExpenses = [];
-    let mismatchExpenses = [];
-    let emptyIncludedExpenses = [];
+    const unassignedExpenses = [];
+    const mismatchExpenses = [];
+    const emptyIncludedExpenses = [];
 
     trip.expenses.forEach((exp) => {
       const includedPeople = trip.people.filter((p) => exp.included[p.id] !== false);
       const cellShares = {};
       let colTotalPaise = 0;
-      let expectedBillPaise = exp.totalPaise || 0;
+      const expectedBillPaise = exp.totalPaise || 0;
       let diffPaise = 0;
 
       if (exp.mode === "equal") {
@@ -307,7 +711,6 @@
           if (cellShares[p.id] === undefined) cellShares[p.id] = 0;
         });
       } else {
-        // Custom mode: each included person pays their exact entered amount
         trip.people.forEach((p) => {
           if (exp.included[p.id] !== false) {
             const val = exp.customPaise[p.id] || 0;
@@ -329,12 +732,10 @@
         }
       }
 
-      // Amount counted toward payer's "Total Paid"
-      const paidForThisExp = colTotalPaise;
       if (colTotalPaise > 0) {
         if (exp.paidBy && personPaid[exp.paidBy] !== undefined) {
-          personPaid[exp.paidBy] += paidForThisExp;
-          totalPaidPaise += paidForThisExp;
+          personPaid[exp.paidBy] += colTotalPaise;
+          totalPaidPaise += colTotalPaise;
         } else {
           unassignedExpenses.push(exp.name);
         }
@@ -357,7 +758,6 @@
       personNet[p.id] = personPaid[p.id] - personShares[p.id];
     });
 
-    // Greedy minimal-transfer settlement
     const settlements = [];
     const canSettle =
       unassignedExpenses.length === 0 &&
@@ -672,13 +1072,11 @@
     updateCalculatedDom();
   }
 
-  // Updates ONLY calculated numbers & settlement panel so inputs never lose focus
   function updateCalculatedDom() {
     const trip = activeTrip();
     const cur = trip.currency;
     const calc = computeTripMath(trip);
 
-    // Top summary stats
     document.getElementById("statGrandTotal").textContent = formatMoney(calc.grandTotalPaise, cur);
     document.getElementById("statPeopleCount").textContent = String(trip.people.length);
     document.getElementById("statExpenseCount").textContent = String(trip.expenses.length);
@@ -698,7 +1096,6 @@
       balEl.className = "stat-value status-danger";
     }
 
-    // Cells & column footers
     trip.expenses.forEach((exp) => {
       const col = calc.columnResults[exp.id];
       if (!col) return;
@@ -709,11 +1106,8 @@
             `[data-cell-share="${CSS.escape(`${exp.id}__${p.id}`)}"]`
           );
           if (!span) return;
-          if (exp.included[p.id] === false) {
-            span.textContent = "Excluded";
-          } else {
-            span.textContent = formatMoney(col.cellShares[p.id] || 0, cur);
-          }
+          span.textContent =
+            exp.included[p.id] === false ? "Excluded" : formatMoney(col.cellShares[p.id] || 0, cur);
         });
       }
 
@@ -722,9 +1116,7 @@
       const colBadgeEl = document.querySelector(`[data-col-badge="${CSS.escape(exp.id)}"]`);
 
       if (colTotalEl) colTotalEl.textContent = formatMoney(col.colTotalPaise, cur);
-      if (colMetaEl) {
-        colMetaEl.textContent = `${col.includedCount} of ${trip.people.length} included`;
-      }
+      if (colMetaEl) colMetaEl.textContent = `${col.includedCount} of ${trip.people.length} included`;
       if (colBadgeEl) {
         if (col.includedCount === 0 && col.expectedBillPaise > 0) {
           colBadgeEl.innerHTML = `<span class="foot-badge foot-badge-danger">Bill ${escapeHtml(formatMoney(col.expectedBillPaise, cur))} unassigned</span>`;
@@ -742,7 +1134,6 @@
       }
     });
 
-    // Row totals
     trip.people.forEach((p) => {
       const shareEl = document.querySelector(`[data-row-share="${CSS.escape(p.id)}"]`);
       const paidEl = document.querySelector(`[data-row-paid="${CSS.escape(p.id)}"]`);
@@ -756,7 +1147,6 @@
       }
     });
 
-    // Grand totals
     const footShare = document.getElementById("footGrandShare");
     const footPaid = document.getElementById("footGrandPaid");
     const footNet = document.getElementById("footGrandNet");
@@ -768,7 +1158,6 @@
       footNet.className = `col-net ${netSum === 0 ? "status-ok" : "status-warn"}`;
     }
 
-    // Settlement panel
     renderSettlementPanel(trip, calc);
   }
 
@@ -848,14 +1237,14 @@
       .join("");
   }
 
-  // -------- Actions & Event Wiring --------
+  // -------- Actions & Modals --------
   let toastTimer = null;
   function showToast(msg) {
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
   }
 
   function openModal(id) {
@@ -888,17 +1277,15 @@
   }
 
   async function copyTextWithFallback(text, successMsg, modalTitle) {
-    // 1. Modern Clipboard API
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       try {
         await navigator.clipboard.writeText(text);
         showToast(successMsg);
         return;
       } catch (_) {
-        // fall through to execCommand
+        // fall through
       }
     }
-    // 2. execCommand('copy') fallback (useful in sandboxed/http/file contexts)
     try {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -916,10 +1303,46 @@
         return;
       }
     } catch (_) {
-      // fall through to modal
+      // fall through
     }
-    // 3. Clean selectable modal fallback
     showCopyFallback(modalTitle, text);
+  }
+
+  function openCloudModal() {
+    const statusLine = document.getElementById("cloudModalStatus");
+    const sourceNote = document.getElementById("cloudConfigSourceNote");
+    const urlInput = document.getElementById("cloudDbUrlInput");
+    const wsInput = document.getElementById("cloudWorkspaceInput");
+    const errBox = document.getElementById("cloudModalError");
+    const disconnectBtn = document.getElementById("cloudDisconnectBtn");
+    const saveBtn = document.getElementById("cloudSaveBtn");
+    const isConfigManaged = cloud.source === "config";
+
+    errBox.classList.add("hidden");
+    urlInput.value = cloud.dbUrl || "";
+    wsInput.value = cloud.workspaceId || "default";
+    urlInput.readOnly = isConfigManaged;
+    wsInput.readOnly = isConfigManaged;
+    saveBtn.disabled = isConfigManaged;
+
+    if (cloud.enabled) {
+      statusLine.textContent = cloud.lastError
+        ? `Connected with error: ${cloud.lastError}`
+        : `✓ Cloud sync active (${ROOM_TRIP_ID ? `trip room: ${ROOM_TRIP_ID}` : `workspace: ${cloud.workspaceId}`})`;
+      sourceNote.textContent = isConfigManaged
+        ? "Loaded from config.js — all phones and laptops visiting this link sync automatically. Edit config.js and re-upload to change or disable."
+        : "Loaded from this browser's local override. Copy these values into config.js and push to GitHub so other devices connect automatically.";
+      disconnectBtn.disabled = isConfigManaged;
+      disconnectBtn.title = isConfigManaged
+        ? "Clear firebaseDatabaseUrl inside config.js to disable globally"
+        : "Switch back to localStorage only";
+    } else {
+      statusLine.textContent = "Currently in Local Only mode (changes stay in this browser).";
+      sourceNote.textContent = "Connect a Firebase Realtime Database URL below to sync edits across your laptop and phone.";
+      disconnectBtn.disabled = true;
+    }
+
+    openModal("cloudModal");
   }
 
   function buildWhatsAppSummary(trip, calc) {
@@ -968,7 +1391,6 @@
     const calc = computeTripMath(trip);
     const rows = [];
 
-    // Header row
     rows.push([
       "Person",
       ...trip.expenses.map((e) => `${e.name} (${e.mode})`),
@@ -977,7 +1399,6 @@
       "Net Balance",
     ]);
 
-    // Person rows
     trip.people.forEach((p) => {
       const expCells = trip.expenses.map((e) => {
         if (e.included[p.id] === false) return "Excluded";
@@ -992,7 +1413,6 @@
       ]);
     });
 
-    // Totals row
     rows.push([
       "Column Total",
       ...trip.expenses.map((e) => fromPaise(calc.columnResults[e.id].colTotalPaise).toFixed(2)),
@@ -1001,7 +1421,6 @@
       fromPaise(calc.totalPaidPaise - calc.sumRowTotals).toFixed(2),
     ]);
 
-    // Paid By row
     rows.push([
       "Paid By",
       ...trip.expenses.map(
@@ -1037,7 +1456,167 @@
     showToast("JSON backup downloaded!");
   }
 
+  async function shareCurrentTrip() {
+    const trip = activeTrip();
+    const baseUrl = window.location.href.split("#")[0].split("?")[0];
+    if (cloud.enabled) {
+      const roomId = ROOM_TRIP_ID || sanitizeKey(trip.id, uid("trip"));
+      const roomUrl = `${cloud.dbUrl}/trips/${encodeURIComponent(roomId)}.json`;
+      const shareUrl = `${baseUrl}?trip=${encodeURIComponent(roomId)}`;
+      // Ensure this trip is also published as a live single-trip room
+      try {
+        await fetch(roomUrl, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...trip,
+            id: roomId,
+            updatedAt: Date.now(),
+            updatedBy: CLIENT_ID,
+          }),
+        });
+      } catch (_) {
+        // Still copy link; user can retry Save & Sync
+      }
+      copyTextWithFallback(shareUrl, "Live trip link copied!", "Copy Live Trip Link");
+      return;
+    }
+
+    const url = `${baseUrl}#trip=${encodeTripToHash(trip)}`;
+    copyTextWithFallback(url, "Snapshot link copied!", "Copy Snapshot Trip Link");
+  }
+
   function bindEvents() {
+    // Cloud Sync controls
+    document.getElementById("cloudSettingsBtn").addEventListener("click", openCloudModal);
+
+    document.getElementById("syncNowBtn").addEventListener("click", async () => {
+      if (!cloud.enabled) return;
+      if (cloud.hasPendingPush) {
+        await pushToCloud({ silent: false });
+      } else {
+        const ok = await pullFromCloud({ fromBoot: false, seedIfEmpty: false });
+        if (ok) showToast("Synced with latest cloud version");
+        else showToast(`Sync failed: ${cloud.lastError || "Check connection"}`);
+      }
+    });
+
+    document.getElementById("exitRoomBtn").addEventListener("click", () => {
+      window.location.href = window.location.href.split("?")[0].split("#")[0];
+    });
+
+    document.getElementById("cloudForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (cloud.source === "config") return;
+      const errBox = document.getElementById("cloudModalError");
+      const saveBtn = document.getElementById("cloudSaveBtn");
+      const rawUrl = document.getElementById("cloudDbUrlInput").value;
+      const rawWs = document.getElementById("cloudWorkspaceInput").value;
+      const cleanUrl = normalizeDbUrl(rawUrl);
+
+      if (!cleanUrl) {
+        errBox.textContent = "Please enter a valid https:// Firebase Realtime Database URL.";
+        errBox.classList.remove("hidden");
+        return;
+      }
+
+      errBox.classList.add("hidden");
+      const wsId = sanitizeKey(rawWs, "default");
+      const prev = {
+        dbUrl: cloud.dbUrl,
+        workspaceId: cloud.workspaceId,
+        source: cloud.source,
+        enabled: cloud.enabled,
+        hasPendingPush: cloud.hasPendingPush,
+        lastError: cloud.lastError,
+      };
+
+      cloud.dbUrl = cleanUrl;
+      cloud.workspaceId = wsId;
+      cloud.source = "browser";
+      cloud.enabled = true;
+      cloud.hasPendingPush = false;
+      saveBtn.disabled = true;
+
+      const ok = await pullFromCloud({ fromBoot: true, forceSwitchTrip: true, seedIfEmpty: true });
+      saveBtn.disabled = false;
+
+      if (ok) {
+        try {
+          localStorage.setItem(
+            CLOUD_OVERRIDE_KEY,
+            JSON.stringify({ firebaseDatabaseUrl: cleanUrl, workspaceId: wsId })
+          );
+        } catch (_) {
+          // ignore storage error
+        }
+        updateCloudChrome();
+        connectRealtimeStream();
+        closeModal("cloudModal");
+        showToast("Connected to cloud sync!");
+      } else {
+        const failMsg = cloud.lastError || "check URL and Firebase rules";
+        Object.assign(cloud, prev);
+        updateCloudChrome();
+        if (!cloud.enabled) {
+          setSyncBadge("local", "Local only", "Saved only in this browser");
+        }
+        errBox.textContent = `Could not connect (${failMsg}).`;
+        errBox.classList.remove("hidden");
+      }
+    });
+
+    document.getElementById("cloudDisconnectBtn").addEventListener("click", () => {
+      if (cloud.source === "config") return;
+      try {
+        localStorage.removeItem(CLOUD_OVERRIDE_KEY);
+      } catch (_) {
+        // ignore
+      }
+      cloud.enabled = false;
+      cloud.dbUrl = "";
+      cloud.source = "none";
+      cloud.hasPendingPush = false;
+      disconnectRealtimeStream();
+      updateCloudChrome();
+      setSyncBadge("local", "Local only", "Saved only in this browser");
+      closeModal("cloudModal");
+      showToast("Switched to local-only mode");
+    });
+
+    // Apply deferred remote update once user finishes editing an input
+    document.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (cloud.pendingRemote && !isMatrixFieldFocused()) {
+          const data = cloud.pendingRemote;
+          cloud.pendingRemote = null;
+          applyRemoteData(data);
+        }
+      }, 60);
+    });
+
+    // Re-check cloud when mobile browser wakes up or reconnects
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && cloud.enabled) {
+        if (cloud.hasPendingPush) {
+          pushToCloud({ silent: true });
+        } else {
+          pullFromCloud({ fromBoot: false, seedIfEmpty: false });
+        }
+        connectRealtimeStream();
+      }
+    });
+
+    window.addEventListener("online", () => {
+      if (!cloud.enabled) return;
+      if (cloud.hasPendingPush) {
+        pushToCloud({ silent: true });
+      } else {
+        pullFromCloud({ fromBoot: false, seedIfEmpty: false });
+      }
+      connectRealtimeStream();
+    });
+
     // Trip name & currency
     document.getElementById("tripNameInput").addEventListener("input", (e) => {
       const trip = activeTrip();
@@ -1049,14 +1628,14 @@
 
     document.getElementById("currencySelect").addEventListener("change", (e) => {
       activeTrip().currency = e.target.value;
-      saveState();
+      saveState({ immediate: true });
       renderMatrixFull();
     });
 
     // Trip switching
     document.getElementById("tripSelect").addEventListener("change", (e) => {
       state.activeTripId = e.target.value;
-      saveState();
+      saveState({ immediate: true });
       renderTripSelector();
       renderMatrixFull();
     });
@@ -1065,7 +1644,7 @@
       const t = normalizeTrip(createEmptyTrip(`Trip ${state.trips.length + 1}`, activeTrip().currency));
       state.trips.unshift(t);
       state.activeTripId = t.id;
-      saveState();
+      saveState({ immediate: true });
       renderTripSelector();
       renderMatrixFull();
       showToast("Created new trip");
@@ -1081,7 +1660,7 @@
         () => {
           state.trips = state.trips.filter((t) => t.id !== trip.id);
           state.activeTripId = state.trips[0].id;
-          saveState();
+          saveState({ immediate: true });
           renderTripSelector();
           renderMatrixFull();
           showToast("Trip deleted");
@@ -1091,9 +1670,15 @@
 
     document.getElementById("loadSampleBtn").addEventListener("click", () => {
       const sample = normalizeTrip(createSampleTrip());
-      state.trips.unshift(sample);
-      state.activeTripId = sample.id;
-      saveState();
+      if (ROOM_TRIP_ID) {
+        sample.id = ROOM_TRIP_ID;
+        state.trips = [sample];
+        state.activeTripId = ROOM_TRIP_ID;
+      } else {
+        state.trips.unshift(sample);
+        state.activeTripId = sample.id;
+      }
+      saveState({ immediate: true });
       renderTripSelector();
       renderMatrixFull();
       showToast("Loaded sample Bangalore Weekend Trip");
@@ -1124,6 +1709,7 @@
       if (e.key === "Escape") {
         closeModal("personModal");
         closeModal("expenseModal");
+        closeModal("cloudModal");
         closeModal("confirmModal");
         closeModal("copyModal");
         confirmCallback = null;
@@ -1154,7 +1740,7 @@
           exp.customPaise[p.id] = 0;
         });
       });
-      saveState();
+      saveState({ immediate: true });
       closeModal("personModal");
       renderMatrixFull();
       showToast(`Added ${names.length} ${names.length === 1 ? "person" : "people"}`);
@@ -1199,7 +1785,7 @@
         included,
         customPaise,
       });
-      saveState();
+      saveState({ immediate: true });
       closeModal("expenseModal");
       renderMatrixFull();
       showToast(`Added "${name}"`);
@@ -1224,7 +1810,7 @@
           "Delete Expense",
           () => {
             trip.expenses = trip.expenses.filter((x) => x.id !== expId);
-            saveState();
+            saveState({ immediate: true });
             renderMatrixFull();
             showToast(`Removed "${exp.name}"`);
           }
@@ -1243,7 +1829,7 @@
               delete ex.customPaise[personId];
               if (ex.paidBy === personId) ex.paidBy = "";
             });
-            saveState();
+            saveState({ immediate: true });
             renderMatrixFull();
             showToast(`Removed "${p.name}"`);
           }
@@ -1252,7 +1838,6 @@
         const nextMode = btn.dataset.mode === "custom" ? "custom" : "equal";
         if (exp.mode === nextMode) return;
         if (nextMode === "custom") {
-          // If custom fields are all zero and bill total exists, pre-fill equal shares for convenience
           const hasAnyCustom = trip.people.some(
             (p) => exp.included[p.id] !== false && (exp.customPaise[p.id] || 0) > 0
           );
@@ -1267,7 +1852,6 @@
             }
           }
         } else {
-          // Switching to equal: if bill total is 0, adopt sum of custom values
           const customSum = trip.people.reduce(
             (acc, p) => acc + (exp.included[p.id] !== false ? exp.customPaise[p.id] || 0 : 0),
             0
@@ -1277,15 +1861,15 @@
           }
         }
         exp.mode = nextMode;
-        saveState();
+        saveState({ immediate: true });
         renderMatrixFull();
       } else if (action === "include-all" && exp) {
         trip.people.forEach((p) => (exp.included[p.id] = true));
-        saveState();
+        saveState({ immediate: true });
         renderMatrixFull();
       } else if (action === "exclude-all" && exp) {
         trip.people.forEach((p) => (exp.included[p.id] = false));
-        saveState();
+        saveState({ immediate: true });
         renderMatrixFull();
       } else if (action === "fill-equal-custom" && exp) {
         const inc = trip.people.filter((p) => exp.included[p.id] !== false);
@@ -1302,7 +1886,7 @@
         inc.forEach((p, idx) => {
           exp.customPaise[p.id] = base + (idx < rem ? 1 : 0);
         });
-        saveState();
+        saveState({ immediate: true });
         renderMatrixFull();
         showToast("Filled custom boxes equally");
       }
@@ -1317,11 +1901,11 @@
 
       if (action === "toggle-include" && exp) {
         exp.included[el.dataset.personId] = el.checked;
-        saveState();
+        saveState({ immediate: true });
         renderMatrixFull();
       } else if (action === "edit-payer" && exp) {
         exp.paidBy = el.value;
-        saveState();
+        saveState({ immediate: true });
         updateCalculatedDom();
       }
     });
@@ -1336,7 +1920,6 @@
         const person = trip.people.find((p) => p.id === el.dataset.personId);
         if (person) {
           person.name = el.value;
-          // Sync name inside "Paid by" dropdowns without losing focus
           document.querySelectorAll(`select[data-action="edit-payer"] option`).forEach((opt) => {
             if (opt.value === person.id) opt.textContent = person.name;
           });
@@ -1368,12 +1951,7 @@
     });
 
     // Share / Copy / Export / Import / Print
-    document.getElementById("shareLinkBtn").addEventListener("click", () => {
-      const trip = activeTrip();
-      const baseUrl = window.location.href.split("#")[0];
-      const url = `${baseUrl}#trip=${encodeTripToHash(trip)}`;
-      copyTextWithFallback(url, "Shareable link copied!", "Copy Shareable Trip Link");
-    });
+    document.getElementById("shareLinkBtn").addEventListener("click", shareCurrentTrip);
 
     document.getElementById("copySummaryBtn").addEventListener("click", () => {
       const trip = activeTrip();
@@ -1395,10 +1973,16 @@
       reader.onload = () => {
         try {
           const parsed = normalizeTrip(JSON.parse(String(reader.result)));
-          parsed.id = uid("trip");
-          state.trips.unshift(parsed);
-          state.activeTripId = parsed.id;
-          saveState();
+          if (ROOM_TRIP_ID) {
+            parsed.id = ROOM_TRIP_ID;
+            state.trips = [parsed];
+            state.activeTripId = ROOM_TRIP_ID;
+          } else {
+            parsed.id = uid("trip");
+            state.trips.unshift(parsed);
+            state.activeTripId = parsed.id;
+          }
+          saveState({ immediate: true });
           renderTripSelector();
           renderMatrixFull();
           showToast(`Imported "${parsed.name}"`);
@@ -1415,8 +1999,10 @@
   }
 
   // -------- Boot --------
-  loadState();
+  resolveCloudConfig();
+  loadLocalState();
   renderTripSelector();
   renderMatrixFull();
   bindEvents();
+  initCloudSync({ isInitialBoot: true });
 })();
