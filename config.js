@@ -12,6 +12,6 @@
    ========================================================================== */
 
 window.TRIPSPLIT_CONFIG = {
-  firebaseDatabaseUrl: "[https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app](https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app)",
+  firebaseDatabaseUrl: "[https://split-trip-bill-default-rtdb.asia-southeast1.firebasedatabase.app/]",
   workspaceId: "my-trips-2026",
 };
