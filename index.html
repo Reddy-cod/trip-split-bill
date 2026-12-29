@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TripSplit — Trip Bill Matrix</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=3" />
 </head>
 <body>
   <div class="app-shell">
@@ -29,19 +29,21 @@
               placeholder="Trip name..."
               maxlength="60"
             />
-            <span id="saveIndicator" class="save-badge" title="Saved automatically in your browser">Saved</span>
+            <span id="saveIndicator" class="save-badge is-local" title="Saved locally in this browser">Local only</span>
           </div>
           <p class="subtitle">Columns are expenses, rows are people. Default is equal split — switch any column to custom or uncheck anyone to exclude.</p>
         </div>
       </div>
 
       <div class="header-actions no-print">
-        <div class="trip-switcher">
+        <div id="tripSwitcherWrap" class="trip-switcher">
           <label for="tripSelect" class="sr-only">Switch trip</label>
           <select id="tripSelect" title="Switch saved trip"></select>
           <button id="newTripBtn" class="btn btn-secondary btn-sm" title="Create a new empty trip">+ New Trip</button>
           <button id="deleteTripBtn" class="btn btn-ghost btn-sm danger-text" title="Delete current trip">Delete</button>
         </div>
+        <button id="syncNowBtn" class="btn btn-secondary btn-sm hidden" title="Save local changes to cloud or pull latest edits">Save &amp; Sync</button>
+        <button id="cloudSettingsBtn" class="btn btn-indigo-soft btn-sm" title="Configure cross-device cloud sync">Cloud Sync</button>
         <label for="currencySelect" class="sr-only">Currency</label>
         <select id="currencySelect" class="currency-select" title="Currency symbol">
           <option value="₹">INR (₹)</option>
@@ -51,6 +53,12 @@
         </select>
       </div>
     </header>
+
+    <!-- Single-trip shared room banner -->
+    <div id="roomBanner" class="room-banner hidden no-print">
+      <span>You are viewing a shared single-trip link. Changes sync live for everyone with this link.</span>
+      <button id="exitRoomBtn" class="btn btn-secondary btn-sm">All Trips</button>
+    </div>
 
     <!-- Summary Strip -->
     <section class="stats-strip" aria-label="Trip summary">
@@ -80,7 +88,7 @@
         <button id="loadSampleBtn" class="btn btn-secondary">Load Sample Trip</button>
       </div>
       <div class="toolbar-right">
-        <button id="shareLinkBtn" class="btn btn-secondary" title="Copy a shareable link containing this trip table">Share Link</button>
+        <button id="shareLinkBtn" class="btn btn-secondary" title="Copy a shareable link for this trip">Share Link</button>
         <button id="exportCsvBtn" class="btn btn-secondary">Export CSV</button>
         <button id="exportJsonBtn" class="btn btn-secondary">Backup JSON</button>
         <button id="importJsonBtn" class="btn btn-secondary">Import JSON</button>
@@ -131,7 +139,7 @@
     </section>
 
     <footer class="app-footer no-print">
-      <span>All data stays locally in your browser via <code>localStorage</code>. Export CSV or JSON anytime to share or back up.</span>
+      <span id="footerStorageNote">Data is currently saved only in this browser (<code>localStorage</code>). Click <strong>Cloud Sync</strong> or set <code>config.js</code> to sync across your laptop and phone.</span>
     </footer>
   </div>
 
@@ -181,6 +189,69 @@
     </div>
   </div>
 
+  <!-- Cloud Sync Modal -->
+  <div id="cloudModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cloudModalTitle">
+    <div class="modal-backdrop" data-close="cloudModal"></div>
+    <div class="modal-panel modal-panel-lg">
+      <h3 id="cloudModalTitle">Cloud Sync (Laptop &amp; Phone)</h3>
+      <p id="cloudModalStatus" class="modal-status-line"></p>
+      <p id="cloudConfigSourceNote" class="field-hint" style="margin-top:0;"></p>
+
+      <form id="cloudForm">
+        <label class="field-label" for="cloudDbUrlInput">Firebase Realtime Database URL</label>
+        <input
+          id="cloudDbUrlInput"
+          class="text-input"
+          type="url"
+          placeholder="https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app"
+        />
+
+        <label class="field-label" for="cloudWorkspaceInput">Workspace ID <span class="optional-tag">(letters, numbers, - or _)</span></label>
+        <input
+          id="cloudWorkspaceInput"
+          class="text-input"
+          type="text"
+          placeholder="default"
+          maxlength="60"
+        />
+        <p class="field-hint">
+          To make <strong>every phone and laptop</strong> connect automatically with zero setup, paste these two values into <code>config.js</code> and push to GitHub. Saving here tests the connection in this browser only.
+        </p>
+
+        <details class="rules-details">
+          <summary>Recommended Firebase Realtime Database Rules</summary>
+          <pre class="rules-code"><code>{
+  "rules": {
+    "workspaces": {
+      "$workspaceId": {
+        ".read": true,
+        ".write": true
+      }
+    },
+    "trips": {
+      "$tripId": {
+        ".read": true,
+        ".write": true
+      }
+    }
+  }
+}</code></pre>
+          <p class="field-hint">Anyone who knows your exact Workspace ID or trip link can read and edit that trip — avoid storing sensitive data like passwords or bank details.</p>
+        </details>
+
+        <div id="cloudModalError" class="inline-alert warning hidden" style="margin-top:12px;"></div>
+
+        <div class="modal-actions modal-actions-split">
+          <button id="cloudDisconnectBtn" type="button" class="btn btn-ghost danger-text">Use Local Only</button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-ghost" data-close="cloudModal">Close</button>
+            <button id="cloudSaveBtn" type="submit" class="btn btn-primary">Connect &amp; Sync</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Confirm Modal -->
   <div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
     <div class="modal-backdrop" data-close="confirmModal"></div>
@@ -211,6 +282,7 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="app.js"></script>
+  <script src="config.js?v=3"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>

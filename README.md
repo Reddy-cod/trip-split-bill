@@ -1,62 +1,70 @@
-# TripSplit — Trip Bill Matrix
+# TripSplit — Trip Bill Matrix (v3 with Cross-Device Cloud Sync)
 
-A clean, zero-dependency trip expense splitter designed for GitHub Pages.
+A zero-dependency trip expense splitter built for GitHub Pages. Now supports optional real-time cloud syncing via **Firebase Realtime Database** so edits made on your laptop reflect on your phone (and everyone else's phone) when opening the same link.
 
-- **Columns** = Expenses (e.g., *Bus to Bangalore*, *Food*, *Hotel Stay*)
-- **Rows** = People on the trip
-- **Equal Split (default)** = Enter the total bill once; it divides evenly among everyone checked (remainder paise/cents are distributed automatically so column totals match the bill down to `0.01`).
-- **Custom / Specific Amounts** = Toggle any expense column to **Custom** and type each person's exact amount. Enter an optional bill total to verify there is no shortfall or overage.
-- **Exclude Someone** = Uncheck the box inside a cell (for example, someone who didn't eat food or didn't take the bus). They are excluded from that column's split and totals.
-- **Row & Column Totals** = Every column ends with the expense total, every row ends with that person's share, and the bottom-right corner reconciles the grand total.
-- **Who Owes Whom** = Select **Paid by** in each column to automatically compute the fewest transfers needed to settle everyone to zero.
-- **Extras** = Multiple saved trips (`localStorage`), currency selector (`₹`, `$`, `€`, `£`), CSV export, JSON backup/import, printable view, WhatsApp summary copy, and shareable URL links (no backend needed).
+## Why Local-Only Didn't Sync
+
+Earlier versions stored everything only in `localStorage` inside that single browser on that single device. Editing on a laptop saved to the laptop's browser only — opening the same URL on a phone loaded that phone's separate storage.
+
+## Enable Cross-Device Sync (Laptop + Phone)
+
+1. Go to the **Firebase Console** (`https://console.firebase.google.com`) and create a free project (no credit card typically required on the Spark plan).
+2. In the left menu, open **Build → Realtime Database → Create Database**, choose a nearby region (such as Singapore `asia-southeast1`), and start in **test mode** (or replace the rules right away below).
+3. In the **Rules** tab, paste these rules and click **Publish**:
+
+```json
+{
+  "rules": {
+    "workspaces": {
+      "$workspaceId": {
+        ".read": true,
+        ".write": true
+      }
+    },
+    "trips": {
+      "$tripId": {
+        ".read": true,
+        ".write": true
+      }
+    }
+  }
+}
+```
+
+   *(This blocks listing the root database while letting anyone with the exact Workspace ID or trip link read and update that trip.)*
+
+4. Copy your **Database URL** from the Realtime Database **Data** tab (looks like `https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app`).
+5. Open **`config.js`** in this folder, paste the URL (no trailing slash), and optionally set `workspaceId` to a custom hard-to-guess string:
+
+```js
+window.TRIPSPLIT_CONFIG = {
+  firebaseDatabaseUrl: "https://your-project-default-rtdb.asia-southeast1.firebasedatabase.app",
+  workspaceId: "my-trips-2026",
+};
+```
+
+6. Upload/push the updated files (`index.html`, `styles.css`, `app.js`, `config.js`, `README.md`, `.gitignore`) to your `Reddy-cod/trip-bill-splitter` GitHub repository so `index.html` and `config.js` sit at the repo root.
+7. **Important first open:** Wait ~1 minute for GitHub Pages to redeploy, then open the link on your **laptop first** (hard refresh with `Cmd + Shift + R` on Mac) so your existing saved edits upload to Firebase first. Then open the same link on your phone and refresh — both stay synced live!
+
+## How Links Work Once Synced
+
+- **Main link** (`https://reddy-cod.github.io/trip-bill-splitter/`): Syncs your full trip workspace across every laptop and phone automatically.
+- **Share Link button** (`?trip=<id>`): Publishes and copies a live-syncing link for that **single trip only** (without showing your other trips in the switcher).
+- **Save & Sync button**: Auto-saves on every change (debounced for typing), and you can tap **Save & Sync** anytime to push/pull immediately.
 
 ## Project Files
 
-```
+```text
 trip-bill-splitter/
-├── index.html   # App layout, matrix table container, and add-item modals
-├── styles.css   # Responsive styling, sticky name column, and print styles
-├── app.js       # Splitting engine, integer-paisa rounding, settlements, export
+├── config.js    # Your Firebase Realtime Database URL & workspaceId
+├── index.html   # Matrix layout, modals, Cloud Sync settings modal
+├── styles.css   # Responsive styling, sticky name column, sync status badges
+├── app.js       # Integer-paisa split engine + REST/SSE real-time cloud sync
 ├── .gitignore   # Ignores macOS/editor junk files
-└── README.md    # Setup & GitHub Pages deployment steps
+└── README.md    # Setup & deployment guide
 ```
 
-## Run Locally on Mac
+## Notes
 
-Simply double-click `index.html`, or run a quick local server from Terminal:
-
-```bash
-cd ~/Downloads/trip-bill-splitter
-python3 -m http.server 8000
-# Open http://localhost:8000 in your browser
-```
-
-## Push to GitHub & Launch on GitHub Pages
-
-1. Create a new **public** repository on GitHub (for example, `trip-bill-splitter`) under `https://github.com/Reddy-cod` (leave *Add a README* unchecked).
-2. Open Terminal inside the extracted folder and run:
-
-```bash
-cd ~/Downloads/trip-bill-splitter
-git init
-git add .
-git commit -m "Initial commit: TripSplit matrix bill splitter"
-git branch -M main
-git remote add origin https://github.com/Reddy-cod/trip-bill-splitter.git
-git push -u origin main
-```
-
-3. Enable GitHub Pages:
-   - Go to **Settings → Pages** in your repository.
-   - Under **Build and deployment → Source**, choose **Deploy from a branch**.
-   - Select branch **`main`** and folder **`/ (root)`**, then click **Save**.
-4. After ~1 minute, your site will be live at:
-   `https://reddy-cod.github.io/trip-bill-splitter/`
-
-### Option B: Upload via GitHub Web UI
-
-1. Create a new public repository named `trip-bill-splitter` under `https://github.com/Reddy-cod`.
-2. Click **uploading an existing file** on the empty repo page.
-3. Drag the **contents inside** the extracted `trip-bill-splitter/` folder (`index.html`, `styles.css`, `app.js`, `.gitignore`, `README.md`) — so `index.html` sits at the repository root — and click **Commit changes**.
-4. Then follow Step 3 above to enable **GitHub Pages** from branch `main` and folder `/ (root)`.
+- Anyone who knows the exact `workspaceId` or shared trip URL can read and edit that trip; avoid storing passwords, bank details, or private sensitive info.
+- If a change made to code files isn't visible on your phone yet, confirm the commit is pushed to `main` and hard-refresh / clear the phone browser's cached copy (cache-busting `?v=3` is already added to CSS/JS tags).
