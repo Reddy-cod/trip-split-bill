@@ -1188,3 +1188,9 @@ thead .col-net {
   padding: 0;
   color: inherit;
 }
+
+.app-version {
+  color: var(--text-muted);
+  opacity: 0.85;
+  font-weight: 500;
+}

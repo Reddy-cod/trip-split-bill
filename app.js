@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TripSplit Matrix v5 — Client-Side Engine + Cross-Device Cloud Sync
+   TripSplit Matrix v6 — Client-Side Engine + Cross-Device Cloud Sync
    - Integer minor units (paise/cents) prevent floating-point drift.
    - Equal split distributes remainder units across included people so
      sum(shares) always equals the column bill total exactly.
@@ -13,6 +13,10 @@
 
   const STORAGE_KEY = "tripsplit_matrix_v1";
   const CLOUD_OVERRIDE_KEY = "tripsplit_cloud_cfg_v1";
+  const BUILTIN_CLOUD_CONFIG = {
+    firebaseDatabaseUrl: "https://split-trip-bill-default-rtdb.asia-southeast1.firebasedatabase.app",
+    workspaceId: "default",
+  };
   const CLIENT_ID = `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
   // -------- Utilities --------
@@ -211,16 +215,16 @@
       exp.id = typeof exp.id === "string" && exp.id ? exp.id : uid("e");
       exp.name = typeof exp.name === "string" ? exp.name : "Expense";
       exp.mode = exp.mode === "custom" ? "custom" : "equal";
-      exp.totalPaise = Number.isInteger(exp.totalPaise) && exp.totalPaise >= 0 ? exp.totalPaise : 0;
+      const parsedTotal = Number(exp.totalPaise);
+      exp.totalPaise = Number.isFinite(parsedTotal) && parsedTotal >= 0 ? Math.round(parsedTotal) : 0;
       exp.paidBy = trip.people.some((p) => p.id === exp.paidBy) ? exp.paidBy : "";
       exp.included = exp.included && typeof exp.included === "object" ? exp.included : {};
       exp.customPaise = exp.customPaise && typeof exp.customPaise === "object" ? exp.customPaise : {};
 
       trip.people.forEach((p) => {
         if (typeof exp.included[p.id] !== "boolean") exp.included[p.id] = true;
-        if (!Number.isInteger(exp.customPaise[p.id]) || exp.customPaise[p.id] < 0) {
-          exp.customPaise[p.id] = 0;
-        }
+        const parsedCustom = Number(exp.customPaise[p.id]);
+        exp.customPaise[p.id] = Number.isFinite(parsedCustom) && parsedCustom >= 0 ? Math.round(parsedCustom) : 0;
       });
     });
 
@@ -278,6 +282,16 @@
     if (fileUrl) {
       cloud.dbUrl = fileUrl;
       cloud.workspaceId = sanitizeKey(fileCfg.workspaceId, "default");
+      cloud.source = "config";
+      cloud.enabled = true;
+      return;
+    }
+
+    // Fallback built-in URL protects against stale cached or missing config.js
+    const builtinUrl = normalizeDbUrl(BUILTIN_CLOUD_CONFIG.firebaseDatabaseUrl);
+    if (builtinUrl) {
+      cloud.dbUrl = builtinUrl;
+      cloud.workspaceId = sanitizeKey(fileCfg.workspaceId || BUILTIN_CLOUD_CONFIG.workspaceId, "default");
       cloud.source = "config";
       cloud.enabled = true;
       return;
@@ -478,7 +492,10 @@
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})`);
+        const hint = res.status === 401 || res.status === 403
+          ? " — check Firebase Realtime Database Rules"
+          : "";
+        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})${hint}`);
       }
       cloud.lastError = "";
       state.updatedAt = payload.updatedAt;
@@ -574,7 +591,10 @@
     try {
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})`);
+        const hint = res.status === 401 || res.status === 403
+          ? " — check Firebase Realtime Database Rules"
+          : "";
+        throw new Error(`HTTP ${res.status} (${res.statusText || "Request failed"})${hint}`);
       }
       const data = await res.json();
       cloud.lastError = "";
@@ -1330,11 +1350,11 @@
         ? `Connected with error: ${cloud.lastError}`
         : `✓ Cloud sync active (${ROOM_TRIP_ID ? `trip room: ${ROOM_TRIP_ID}` : `workspace: ${cloud.workspaceId}`})`;
       sourceNote.textContent = isConfigManaged
-        ? "Loaded from config.js — all phones and laptops visiting this link sync automatically. Edit config.js and re-upload to change or disable."
+        ? "Pre-configured in this project (v6) — all phones and laptops visiting this link sync automatically. Edit config.js (and BUILTIN_CLOUD_CONFIG in app.js) to change."
         : "Loaded from this browser's local override. Copy these values into config.js and push to GitHub so other devices connect automatically.";
       disconnectBtn.disabled = isConfigManaged;
       disconnectBtn.title = isConfigManaged
-        ? "Clear firebaseDatabaseUrl inside config.js to disable globally"
+        ? "Clear firebaseDatabaseUrl in config.js and BUILTIN_CLOUD_CONFIG in app.js to disable globally"
         : "Switch back to localStorage only";
     } else {
       statusLine.textContent = "Currently in Local Only mode (changes stay in this browser).";
