@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TripSplit Matrix v3 — Client-Side Engine + Cross-Device Cloud Sync
+   TripSplit Matrix v5 — Client-Side Engine + Cross-Device Cloud Sync
    - Integer minor units (paise/cents) prevent floating-point drift.
    - Equal split distributes remainder units across included people so
      sum(shares) always equals the column bill total exactly.
