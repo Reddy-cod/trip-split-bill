@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TripSplit — Trip Bill Matrix</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="brand-group">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+            <line x1="9" y1="4" x2="9" y2="20"></line>
+            <line x1="15" y1="10" x2="15" y2="20"></line>
+          </svg>
+        </div>
+        <div>
+          <div class="trip-title-row">
+            <input
+              id="tripNameInput"
+              class="trip-title-input"
+              type="text"
+              aria-label="Trip name"
+              placeholder="Trip name..."
+              maxlength="60"
+            />
+            <span id="saveIndicator" class="save-badge" title="Saved automatically in your browser">Saved</span>
+          </div>
+          <p class="subtitle">Columns are expenses, rows are people. Default is equal split — switch any column to custom or uncheck anyone to exclude.</p>
+        </div>
+      </div>
+
+      <div class="header-actions no-print">
+        <div class="trip-switcher">
+          <label for="tripSelect" class="sr-only">Switch trip</label>
+          <select id="tripSelect" title="Switch saved trip"></select>
+          <button id="newTripBtn" class="btn btn-secondary btn-sm" title="Create a new empty trip">+ New Trip</button>
+          <button id="deleteTripBtn" class="btn btn-ghost btn-sm danger-text" title="Delete current trip">Delete</button>
+        </div>
+        <label for="currencySelect" class="sr-only">Currency</label>
+        <select id="currencySelect" class="currency-select" title="Currency symbol">
+          <option value="₹">INR (₹)</option>
+          <option value="$">USD ($)</option>
+          <option value="€">EUR (€)</option>
+          <option value="£">GBP (£)</option>
+        </select>
+      </div>
+    </header>
+
+    <!-- Summary Strip -->
+    <section class="stats-strip" aria-label="Trip summary">
+      <div class="stat-card">
+        <span class="stat-label">Total Trip Cost</span>
+        <span id="statGrandTotal" class="stat-value">₹0.00</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">People</span>
+        <span id="statPeopleCount" class="stat-value">0</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Expenses</span>
+        <span id="statExpenseCount" class="stat-value">0</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Reconciliation</span>
+        <span id="statBalanceCheck" class="stat-value status-ok">✓ Balanced</span>
+      </div>
+    </section>
+
+    <!-- Toolbar -->
+    <section class="toolbar no-print" aria-label="Actions">
+      <div class="toolbar-left">
+        <button id="addPersonBtn" class="btn btn-primary">+ Add Person</button>
+        <button id="addExpenseBtn" class="btn btn-primary btn-indigo-soft">+ Add Expense</button>
+        <button id="loadSampleBtn" class="btn btn-secondary">Load Sample Trip</button>
+      </div>
+      <div class="toolbar-right">
+        <button id="shareLinkBtn" class="btn btn-secondary" title="Copy a shareable link containing this trip table">Share Link</button>
+        <button id="exportCsvBtn" class="btn btn-secondary">Export CSV</button>
+        <button id="exportJsonBtn" class="btn btn-secondary">Backup JSON</button>
+        <button id="importJsonBtn" class="btn btn-secondary">Import JSON</button>
+        <input id="importJsonInput" type="file" accept="application/json,.json" hidden />
+        <button id="printBtn" class="btn btn-ghost">Print</button>
+      </div>
+    </section>
+
+    <!-- Main Matrix Card -->
+    <main class="matrix-card">
+      <div class="matrix-hint no-print">
+        <span><strong>Tip:</strong> Uncheck a box to exclude someone from that column. In <em>Equal</em> mode, enter the total bill at the top of the column. In <em>Custom</em> mode, enter each person's exact amount.</span>
+      </div>
+
+      <div id="tableScrollWrap" class="table-scroll-wrap">
+        <table id="splitMatrix" class="split-matrix">
+          <thead id="matrixHead"></thead>
+          <tbody id="matrixBody"></tbody>
+          <tfoot id="matrixFoot"></tfoot>
+        </table>
+      </div>
+
+      <div id="emptyState" class="empty-state hidden">
+        <p id="emptyStateText">Add people and expenses to start splitting your trip bill.</p>
+      </div>
+    </main>
+
+    <!-- Settlement & Breakdown Section -->
+    <section class="settlement-section" aria-label="Balances and settlements">
+      <div class="settlement-card">
+        <div class="settlement-header">
+          <div>
+            <h2>Who Owes Whom (Settlement Plan)</h2>
+            <p class="section-subtitle">Select <strong>Paid by</strong> at the top of each expense column to calculate the fewest transfers needed to settle everyone to zero.</p>
+          </div>
+          <button id="copySummaryBtn" class="btn btn-secondary btn-sm no-print">Copy Summary for WhatsApp</button>
+        </div>
+
+        <div id="settlementWarning" class="inline-alert warning hidden"></div>
+        <div id="settlementList" class="settlement-list"></div>
+      </div>
+
+      <div class="settlement-card">
+        <h2>Person-by-Person Totals</h2>
+        <p class="section-subtitle">Positive balance means they get money back; negative means they need to pay.</p>
+        <div id="personSummaryGrid" class="person-summary-grid"></div>
+      </div>
+    </section>
+
+    <footer class="app-footer no-print">
+      <span>All data stays locally in your browser via <code>localStorage</code>. Export CSV or JSON anytime to share or back up.</span>
+    </footer>
+  </div>
+
+  <!-- Add Person Modal -->
+  <div id="personModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="personModalTitle">
+    <div class="modal-backdrop" data-close="personModal"></div>
+    <div class="modal-panel">
+      <h3 id="personModalTitle">Add Person</h3>
+      <form id="personForm">
+        <label class="field-label" for="personNameInput">Name</label>
+        <input id="personNameInput" class="text-input" type="text" placeholder="e.g., Rahul" maxlength="40" required />
+        <p class="field-hint">Tip: You can add multiple people separated by commas (e.g., <em>Rahul, Priya, Kiran</em>).</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="personModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add to Trip</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add Expense Modal -->
+  <div id="expenseModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="expenseModalTitle">
+    <div class="modal-backdrop" data-close="expenseModal"></div>
+    <div class="modal-panel">
+      <h3 id="expenseModalTitle">Add Expense Column</h3>
+      <form id="expenseForm">
+        <label class="field-label" for="expenseNameInput">Expense Name</label>
+        <input id="expenseNameInput" class="text-input" type="text" placeholder="e.g., Bus to Bangalore, Food, Hotel" maxlength="50" required />
+
+        <label class="field-label" for="expenseModeSelect">Split Mode</label>
+        <select id="expenseModeSelect" class="text-input">
+          <option value="equal">Equal split (default)</option>
+          <option value="custom">Custom / Specific amount per person</option>
+        </select>
+
+        <label class="field-label" for="expenseTotalInput">Total Bill Amount <span class="optional-tag">(optional for custom)</span></label>
+        <input id="expenseTotalInput" class="text-input" type="number" min="0" step="0.01" placeholder="0.00" />
+
+        <label class="field-label" for="expensePaidBySelect">Paid By <span class="optional-tag">(optional)</span></label>
+        <select id="expensePaidBySelect" class="text-input"></select>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close="expenseModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Add Expense</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Confirm Modal -->
+  <div id="confirmModal" class="modal hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
+    <div class="modal-backdrop" data-close="confirmModal"></div>
+    <div class="modal-panel modal-panel-sm">
+      <h3 id="confirmModalTitle">Confirm Action</h3>
+      <p id="confirmModalMessage" class="modal-message"></p>
+      <div class="modal-actions">
+        <button id="confirmCancelBtn" type="button" class="btn btn-ghost" data-close="confirmModal">Cancel</button>
+        <button id="confirmOkBtn" type="button" class="btn btn-danger">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Copy Fallback Modal -->
+  <div id="copyModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="copyModalTitle">
+    <div class="modal-backdrop" data-close="copyModal"></div>
+    <div class="modal-panel">
+      <h3 id="copyModalTitle">Copy Text</h3>
+      <p class="field-hint" style="margin-top:0;margin-bottom:8px;">Select all and copy below:</p>
+      <textarea id="copyModalText" class="text-input copy-textarea" rows="6" readonly></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" data-close="copyModal">Close</button>
+        <button id="copyModalSelectBtn" type="button" class="btn btn-primary">Select All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
