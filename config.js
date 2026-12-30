@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TripSplit Cloud Sync Configuration (v6)
+   TripSplit Cloud Sync Configuration (v7)
    --------------------------------------------------------------------------
    Pre-configured for your Firebase Realtime Database so every laptop and
    phone visiting https://reddy-cod.github.io/trip-split-bill/

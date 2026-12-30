@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TripSplit — Trip Bill Matrix</title>
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <div class="app-shell">
@@ -67,6 +67,10 @@
         <span id="statGrandTotal" class="stat-value">₹0.00</span>
       </div>
       <div class="stat-card">
+        <span class="stat-label">Paid Back</span>
+        <span id="statPaidBack" class="stat-value status-ok">₹0.00</span>
+      </div>
+      <div class="stat-card">
         <span class="stat-label">People</span>
         <span id="statPeopleCount" class="stat-value">0</span>
       </div>
@@ -100,7 +104,7 @@
     <!-- Main Matrix Card -->
     <main class="matrix-card">
       <div class="matrix-hint no-print">
-        <span><strong>Tip:</strong> Uncheck a box to exclude someone from that column. In <em>Equal</em> mode, enter the total bill at the top of the column. In <em>Custom</em> mode, enter each person's exact amount.</span>
+        <span><strong>Tip:</strong> Uncheck a box to exclude someone. Select <strong>Paid by</strong> at the top of a column to enable <strong>Unpaid / Paid</strong> buttons inside each cell — marking <em>Paid</em> reduces both what that person owes and the payer's return amount.</span>
       </div>
 
       <div id="tableScrollWrap" class="table-scroll-wrap">
@@ -139,7 +143,7 @@
     </section>
 
     <footer class="app-footer no-print">
-      <span id="footerStorageNote">Connecting to cloud sync…</span> <span class="app-version">· TripSplit v6</span>
+      <span id="footerStorageNote">Connecting to cloud sync…</span> <span class="app-version">· TripSplit v7</span>
     </footer>
   </div>
 
@@ -282,7 +286,7 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="config.js?v=6"></script>
-  <script src="app.js?v=6"></script>
+  <script src="config.js?v=7"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

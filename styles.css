@@ -1194,3 +1194,147 @@ thead .col-net {
   opacity: 0.85;
   font-weight: 500;
 }
+
+/* Paid / Unpaid Reimbursement Status Pills (v7) */
+.exp-paid-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.14);
+  font-size: 0.71rem;
+  color: #94a3b8;
+}
+
+.exp-paid-actions.is-hidden {
+  display: none;
+}
+
+.exp-paid-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cell-status-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: 5px;
+  min-height: 20px;
+}
+
+.cell-status-row:empty {
+  display: none;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  line-height: 1.2;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.05s;
+}
+
+button.status-pill {
+  cursor: pointer;
+}
+
+button.status-pill:active {
+  transform: translateY(1px);
+}
+
+button.status-pill:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.status-pill-unpaid {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: #fcd34d;
+}
+
+.status-pill-unpaid:hover {
+  background: #fef3c7;
+  border-color: #f59e0b;
+}
+
+.status-pill-paid {
+  background: #dcfce7;
+  color: #166534;
+  border-color: #86efac;
+}
+
+.status-pill-paid:hover {
+  background: #bbf7d0;
+  border-color: #4ade80;
+}
+
+.status-pill-payer {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  border-color: #c7d2fe;
+  font-weight: 600;
+}
+
+.split-matrix tbody tr td.cell-settled,
+.split-matrix tbody tr:nth-child(even) td.cell-settled {
+  background: #f0fdf4;
+}
+
+.split-matrix tbody tr:hover td.cell-settled {
+  background: #dcfce7;
+}
+
+.cell-settled .cell-share-text {
+  color: #166534;
+}
+
+.cell-settled .cell-num-input {
+  border-color: #86efac;
+  color: #166534;
+  background: #ffffff;
+}
+
+.cell-sub-note {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cell-sub-note.is-settled {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.foot-badge-info {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+
+.foot-badge-muted {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+@media print {
+  .status-pill,
+  .cell-settled {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
