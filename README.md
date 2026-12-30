@@ -1,17 +1,21 @@
-# TripSplit — Trip Bill Matrix (v6 · `Reddy-cod/trip-split-bill`)
+# TripSplit — Trip Bill Matrix (v7 · `Reddy-cod/trip-split-bill`)
 
-A zero-dependency trip expense splitter hosted on GitHub Pages and pre-configured to sync live across laptops and phones using **Firebase Realtime Database**.
+A zero-dependency trip expense splitter hosted on GitHub Pages with live **Firebase Realtime Database** cloud sync across laptops and phones.
 
 - **Live URL:** `https://reddy-cod.github.io/trip-split-bill/`
 - **Firebase Realtime Database URL:** `https://split-trip-bill-default-rtdb.asia-southeast1.firebasedatabase.app`
 - **Workspace ID:** `default`
 
-## What's New in v6
+## What's New in v7
 
-- **Built-in database fallback in `app.js`:** Even if a browser serves an older cached `config.js` (or `config.js` is temporarily missing), `app.js` still connects automatically to `https://split-trip-bill-default-rtdb.asia-southeast1.firebasedatabase.app`.
-- **Visible `TripSplit v6` footer label & `?v=6` cache-busting** so you can verify immediately on both Mac and phone that the latest build is live.
-- **Clearer permission errors:** Flags HTTP 401/403 responses with a reminder to check Firebase Realtime Database Rules.
-- **Hardened number normalization:** Safely handles numeric strings or floats for `totalPaise` and `customPaise` when reading from Firebase.
+- **Paid / Unpaid toggle inside every expense cell:** Once **Paid by** is set on an expense column, the payer shows a **`Payer`** badge and every other included person gets a clickable **`Unpaid` / `✓ Paid`** pill.
+- **Instant balance & return updates:** Clicking **`Unpaid` → `✓ Paid`** (for example, *lireesh* paying *prekshitha* `₹192.33` for *Train to davangere*) immediately:
+  - reduces what that person still owes (e.g., *lireesh*'s Net Balance drops from `−₹192.33` to `₹0.00`, and `Due:` updates under Row Total),
+  - reduces the payer's return amount (e.g., *prekshitha*'s return drops from `+₹961.67` to `+₹769.34`),
+  - increments the **Paid Back** summary card while keeping **Total Trip Cost** (`₹1,154.00`) intact,
+  - updates the **Who Owes Whom** transfer list, **Person-by-Person Totals** cards, column footer (`1/5 paid back · ₹769.34 left`), WhatsApp summary, and CSV export, and syncs live to Firebase.
+- **Quick bulk links & safe payer changes:** Each column header includes **Mark all: Paid · Unpaid**, and switching **Paid by** warns before resetting existing paid-back marks so balances stay accurate.
+- **Full compatibility:** Existing trips in Firebase load cleanly with everyone defaulting to `Unpaid` (no data loss).
 
 ## Publish to GitHub Pages
 
@@ -19,26 +23,27 @@ A zero-dependency trip expense splitter hosted on GitHub Pages and pre-configure
 
 1. Open **`https://github.com/Reddy-cod/trip-split-bill`** (branch **`main`**).
 2. Click **Add file → Upload files**.
-3. Extract `trip-split-bill-v6.zip`, open the **`trip-split-bill/`** folder, and drag the **files inside it** — `index.html`, `config.js`, `app.js`, `styles.css`, and `README.md` (plus `.gitignore` if visible) — so `index.html`, `config.js`, and `app.js` sit **directly at the repository root** (not inside a subfolder).
+3. Extract `trip-split-bill-v7.zip`, open the **`trip-split-bill/`** folder, and drag the **files inside it** (`index.html`, `config.js`, `app.js`, `styles.css`, `README.md`, and `.gitignore` if visible) directly into the repository root — not the outer folder itself.
 4. Click **Commit changes**.
 
 ### Option 2: Terminal on Mac
 
 ```bash
 cd ~/Downloads/trip-split-bill
-git init
 git add .
-git commit -m "Publish TripSplit v6 with built-in Firebase cloud sync"
-git branch -M main
-git remote add origin https://github.com/Reddy-cod/trip-split-bill.git
-git push -u origin main
+git commit -m "TripSplit v7: add per-person Paid/Unpaid toggle per expense"
+git push origin main
 ```
 
-*(If that folder is already linked to GitHub, run `git add .`, `git commit -m "Update to TripSplit v6"`, and `git push origin main`.)*
+## Verify After Publishing
 
-## Firebase Realtime Database Rules (Required)
+1. Check **Actions** on GitHub until the latest **pages build and deployment** run shows a green checkmark (usually 1–2 minutes).
+2. Open **`https://reddy-cod.github.io/trip-split-bill/`** in Safari on your Mac and press **`Option + Command + R`** (**View → Reload Page From Origin**); confirm the bottom footer reads **`TripSplit v7`**.
+3. Click **Unpaid** on any person's cell under an expense that has **Paid by** selected, verify it switches to green **`✓ Paid`**, and refresh your phone to confirm it synced live.
 
-In the Firebase Console, open **Realtime Database → Rules**, replace the default test-mode rules (which expire and block access) with this JSON, and click **Publish**:
+## Firebase Realtime Database Rules
+
+If needed, ensure these rules are published in Firebase Console → **Realtime Database → Rules**:
 
 ```json
 {
@@ -59,27 +64,14 @@ In the Firebase Console, open **Realtime Database → Rules**, replace the defau
 }
 ```
 
-## Verify It Worked
-
-1. In GitHub, open the **Actions** tab and wait until the latest **pages build and deployment** run shows a green checkmark (usually 1–2 minutes).
-2. Open **`https://reddy-cod.github.io/trip-split-bill/`** in Safari on your Mac and press **`Option + Command + R`** (**View → Reload Page From Origin**).
-3. Scroll to the bottom footer and confirm it shows **`TripSplit v6`**.
-4. Click **Cloud Sync** — the database URL should display `https://split-trip-bill-default-rtdb.asia-southeast1.firebasedatabase.app`, both fields should be read-only, and the note should say **`Pre-configured in this project (v6) — all phones and laptops visiting this link sync automatically.`**
-5. Open the same URL on your phone and refresh — both devices will sync live.
-
 ## Project Files
 
 ```text
 trip-split-bill/
 ├── config.js    # Pre-configured Firebase Realtime Database URL & workspaceId
-├── index.html   # Matrix layout, modals, ?v=6 cache-busting & v6 footer label
-├── styles.css   # Responsive layout, sticky name column, sync status badges
-├── app.js       # Integer-paisa split engine + built-in fallback + Firebase sync
+├── index.html   # Matrix layout, Paid Back stat card, ?v=7 cache-busting, v7 footer
+├── styles.css   # Responsive layout, Paid/Unpaid pill styles, settled cell highlights
+├── app.js       # Integer-paisa split + reimbursement engine + built-in Firebase sync
 ├── .gitignore   # Ignores .DS_Store and editor files
-└── README.md    # Upload, rules, and verification guide
+└── README.md    # Feature overview, upload, and rules guide
 ```
-
-## Notes
-
-- Anyone who knows the exact `workspaceId` (`default`) or a shared `?trip=<id>` link can read and edit that trip — avoid storing sensitive details such as passwords or bank numbers.
-- If your bill total shows `₹0.00`, re-enter the bill total in the column header (or use **Import JSON** if you saved a backup) — it will sync to Firebase and update your phone automatically.

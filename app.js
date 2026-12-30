@@ -1,5 +1,5 @@
 /* ==========================================================================
-   TripSplit Matrix v6 — Client-Side Engine + Cross-Device Cloud Sync
+   TripSplit Matrix v7 — Client-Side Engine + Cross-Device Cloud Sync
    - Integer minor units (paise/cents) prevent floating-point drift.
    - Equal split distributes remainder units across included people so
      sum(shares) always equals the column bill total exactly.
@@ -133,6 +133,7 @@
             [p4.id]: false,
           },
           customPaise: {},
+          settled: {},
         },
         {
           id: "e_food",
@@ -152,6 +153,7 @@
             [p3.id]: 0,
             [p4.id]: 38000,
           },
+          settled: {},
         },
         {
           id: "e_hotel",
@@ -166,6 +168,7 @@
             [p4.id]: true,
           },
           customPaise: {},
+          settled: {},
         },
       ],
     };
@@ -189,6 +192,7 @@
           paidBy: "",
           included: {},
           customPaise: {},
+          settled: {},
         },
       ],
     };
@@ -220,11 +224,13 @@
       exp.paidBy = trip.people.some((p) => p.id === exp.paidBy) ? exp.paidBy : "";
       exp.included = exp.included && typeof exp.included === "object" ? exp.included : {};
       exp.customPaise = exp.customPaise && typeof exp.customPaise === "object" ? exp.customPaise : {};
+      exp.settled = exp.settled && typeof exp.settled === "object" ? exp.settled : {};
 
       trip.people.forEach((p) => {
         if (typeof exp.included[p.id] !== "boolean") exp.included[p.id] = true;
         const parsedCustom = Number(exp.customPaise[p.id]);
         exp.customPaise[p.id] = Number.isFinite(parsedCustom) && parsedCustom >= 0 ? Math.round(parsedCustom) : 0;
+        if (typeof exp.settled[p.id] !== "boolean") exp.settled[p.id] = false;
       });
     });
 
@@ -694,15 +700,22 @@
   // -------- Core Calculation Engine --------
   function computeTripMath(trip) {
     const personShares = {};
-    const personPaid = {};
+    const personPaidUpfront = {};
+    const personRepaid = {};
+    const personReceived = {};
+    const personUnpaidShare = {};
     trip.people.forEach((p) => {
       personShares[p.id] = 0;
-      personPaid[p.id] = 0;
+      personPaidUpfront[p.id] = 0;
+      personRepaid[p.id] = 0;
+      personReceived[p.id] = 0;
+      personUnpaidShare[p.id] = 0;
     });
 
     const columnResults = {};
     let grandTotalPaise = 0;
-    let totalPaidPaise = 0;
+    let totalPaidUpfrontPaise = 0;
+    let totalRepaidPaise = 0;
     const unassignedExpenses = [];
     const mismatchExpenses = [];
     const emptyIncludedExpenses = [];
@@ -710,6 +723,7 @@
     trip.expenses.forEach((exp) => {
       const includedPeople = trip.people.filter((p) => exp.included[p.id] !== false);
       const cellShares = {};
+      const cellSettled = {};
       let colTotalPaise = 0;
       const expectedBillPaise = exp.totalPaise || 0;
       let diffPaise = 0;
@@ -752,36 +766,85 @@
         }
       }
 
+      const hasPayer = Boolean(exp.paidBy && personPaidUpfront[exp.paidBy] !== undefined);
       if (colTotalPaise > 0) {
-        if (exp.paidBy && personPaid[exp.paidBy] !== undefined) {
-          personPaid[exp.paidBy] += colTotalPaise;
-          totalPaidPaise += colTotalPaise;
+        if (hasPayer) {
+          personPaidUpfront[exp.paidBy] += colTotalPaise;
+          totalPaidUpfrontPaise += colTotalPaise;
         } else {
           unassignedExpenses.push(exp.name);
         }
       }
 
+      // Per-person Paid / Unpaid reimbursement tracking against this expense's payer
+      let owesPayerCount = 0;
+      let settledCount = 0;
+      let settledPaise = 0;
+      let unpaidPaise = 0;
+      const settledNames = [];
+
+      trip.people.forEach((p) => {
+        const share = cellShares[p.id] || 0;
+        const isInc = exp.included[p.id] !== false;
+        const isPayer = hasPayer && p.id === exp.paidBy;
+        if (isInc && share > 0 && hasPayer && !isPayer) {
+          owesPayerCount += 1;
+          const isMarkedPaid = exp.settled && exp.settled[p.id] === true;
+          cellSettled[p.id] = isMarkedPaid;
+          if (isMarkedPaid) {
+            settledCount += 1;
+            settledPaise += share;
+            settledNames.push(p.name);
+            personRepaid[p.id] += share;
+            personReceived[exp.paidBy] += share;
+            totalRepaidPaise += share;
+          } else {
+            unpaidPaise += share;
+            personUnpaidShare[p.id] += share;
+          }
+        } else {
+          cellSettled[p.id] = false;
+          if (isInc && share > 0 && !hasPayer) {
+            personUnpaidShare[p.id] += share;
+          }
+        }
+      });
+
       grandTotalPaise += colTotalPaise;
 
       columnResults[exp.id] = {
         cellShares,
+        cellSettled,
         colTotalPaise,
         expectedBillPaise,
         diffPaise,
         includedCount: includedPeople.length,
+        hasPayer,
+        owesPayerCount,
+        settledCount,
+        settledPaise,
+        unpaidPaise,
+        settledNames,
       };
     });
 
-    const sumRowTotals = trip.people.reduce((acc, p) => acc + personShares[p.id], 0);
+    // Net paid out-of-pocket = upfront bill paid + reimbursements sent - reimbursements received
+    const personPaid = {};
     const personNet = {};
+    let totalPaidPaise = 0;
     trip.people.forEach((p) => {
+      personPaid[p.id] = personPaidUpfront[p.id] + personRepaid[p.id] - personReceived[p.id];
       personNet[p.id] = personPaid[p.id] - personShares[p.id];
+      totalPaidPaise += personPaid[p.id];
     });
+
+    const sumRowTotals = trip.people.reduce((acc, p) => acc + personShares[p.id], 0);
 
     const settlements = [];
     const canSettle =
       unassignedExpenses.length === 0 &&
       emptyIncludedExpenses.length === 0 &&
+      grandTotalPaise === totalPaidUpfrontPaise &&
       grandTotalPaise === totalPaidPaise;
 
     if (canSettle && grandTotalPaise > 0) {
@@ -816,9 +879,15 @@
     return {
       columnResults,
       personShares,
+      personPaidUpfront,
+      personRepaid,
+      personReceived,
+      personUnpaidShare,
       personPaid,
       personNet,
       grandTotalPaise,
+      totalPaidUpfrontPaise,
+      totalRepaidPaise,
       totalPaidPaise,
       sumRowTotals,
       isReconciled: sumRowTotals === grandTotalPaise,
@@ -966,6 +1035,14 @@
                   : `<span style="font-size:0.71rem;color:#94a3b8;">Default split</span>`
               }
             </div>
+
+            <div class="exp-paid-actions ${exp.paidBy ? "" : "is-hidden"}" data-exp-paid-actions="${escapeAttr(exp.id)}">
+              <span>Mark all:</span>
+              <span class="exp-paid-links">
+                <button type="button" class="link-btn-dark" data-action="mark-all-paid" data-exp-id="${escapeAttr(exp.id)}">Paid</button>
+                <button type="button" class="link-btn-dark" data-action="mark-all-unpaid" data-exp-id="${escapeAttr(exp.id)}">Unpaid</button>
+              </span>
+            </div>
           </div>
         </th>`;
     });
@@ -1023,6 +1100,7 @@
                   ${isInc ? `${escapeHtml(cur)}0.00` : "Excluded"}
                 </span>
               </div>
+              <div class="cell-status-row" data-cell-status="${escapeAttr(cellKey)}"></div>
             </td>`;
         } else {
           const customVal =
@@ -1057,13 +1135,20 @@
                   />
                 </div>
               </div>
+              <div class="cell-status-row" data-cell-status="${escapeAttr(cellKey)}"></div>
             </td>`;
         }
       });
 
       bodyHtml += `
-        <td class="col-total-share" data-row-share="${escapeAttr(person.id)}">${escapeHtml(cur)}0.00</td>
-        <td class="col-paid" data-row-paid="${escapeAttr(person.id)}">${escapeHtml(cur)}0.00</td>
+        <td class="col-total-share">
+          <div data-row-share="${escapeAttr(person.id)}">${escapeHtml(cur)}0.00</div>
+          <span class="cell-sub-note" data-row-share-sub="${escapeAttr(person.id)}"></span>
+        </td>
+        <td class="col-paid">
+          <div data-row-paid="${escapeAttr(person.id)}">${escapeHtml(cur)}0.00</div>
+          <span class="cell-sub-note" data-row-paid-sub="${escapeAttr(person.id)}"></span>
+        </td>
         <td class="col-net" data-row-net="${escapeAttr(person.id)}">${escapeHtml(cur)}0.00</td>
       </tr>`;
     });
@@ -1079,6 +1164,7 @@
           <div class="foot-total-main" data-col-total="${escapeAttr(exp.id)}">${escapeHtml(cur)}0.00</div>
           <div class="foot-meta" data-col-meta="${escapeAttr(exp.id)}">0 people</div>
           <div data-col-badge="${escapeAttr(exp.id)}"></div>
+          <div data-col-paid-badge="${escapeAttr(exp.id)}"></div>
         </td>`;
     });
 
@@ -1098,6 +1184,8 @@
     const calc = computeTripMath(trip);
 
     document.getElementById("statGrandTotal").textContent = formatMoney(calc.grandTotalPaise, cur);
+    const statPaidBackEl = document.getElementById("statPaidBack");
+    if (statPaidBackEl) statPaidBackEl.textContent = formatMoney(calc.totalRepaidPaise, cur);
     document.getElementById("statPeopleCount").textContent = String(trip.people.length);
     document.getElementById("statExpenseCount").textContent = String(trip.expenses.length);
 
@@ -1120,20 +1208,50 @@
       const col = calc.columnResults[exp.id];
       if (!col) return;
 
-      if (exp.mode === "equal") {
-        trip.people.forEach((p) => {
-          const span = document.querySelector(
-            `[data-cell-share="${CSS.escape(`${exp.id}__${p.id}`)}"]`
-          );
-          if (!span) return;
-          span.textContent =
-            exp.included[p.id] === false ? "Excluded" : formatMoney(col.cellShares[p.id] || 0, cur);
-        });
+      const paidActionsEl = document.querySelector(`[data-exp-paid-actions="${CSS.escape(exp.id)}"]`);
+      if (paidActionsEl) {
+        paidActionsEl.classList.toggle("is-hidden", !col.hasPayer);
       }
+
+      trip.people.forEach((p) => {
+        const key = `${exp.id}__${p.id}`;
+        const isInc = exp.included[p.id] !== false;
+        const share = col.cellShares[p.id] || 0;
+        const isPayer = col.hasPayer && p.id === exp.paidBy;
+        const isSettled = isInc && share > 0 && col.hasPayer && !isPayer && col.cellSettled[p.id] === true;
+
+        if (exp.mode === "equal") {
+          const span = document.querySelector(`[data-cell-share="${CSS.escape(key)}"]`);
+          if (span) {
+            span.textContent = !isInc ? "Excluded" : formatMoney(share, cur);
+          }
+        }
+
+        const td = document.querySelector(`[data-cell-td="${CSS.escape(key)}"]`);
+        if (td) {
+          td.classList.toggle("cell-settled", isSettled);
+        }
+
+        const statusEl = document.querySelector(`[data-cell-status="${CSS.escape(key)}"]`);
+        if (statusEl) {
+          if (isInc && share > 0 && col.hasPayer) {
+            if (isPayer) {
+              statusEl.innerHTML = `<span class="status-pill status-pill-payer" title="Paid the original bill upfront">Payer</span>`;
+            } else if (isSettled) {
+              statusEl.innerHTML = `<button type="button" class="status-pill status-pill-paid" data-action="toggle-settled" data-exp-id="${escapeAttr(exp.id)}" data-person-id="${escapeAttr(p.id)}" aria-pressed="true" title="Marked paid to payer — click to switch back to Unpaid">&#10003; Paid</button>`;
+            } else {
+              statusEl.innerHTML = `<button type="button" class="status-pill status-pill-unpaid" data-action="toggle-settled" data-exp-id="${escapeAttr(exp.id)}" data-person-id="${escapeAttr(p.id)}" aria-pressed="false" title="Click once ${escapeAttr(p.name)} pays back the payer">Unpaid</button>`;
+            }
+          } else {
+            statusEl.innerHTML = "";
+          }
+        }
+      });
 
       const colTotalEl = document.querySelector(`[data-col-total="${CSS.escape(exp.id)}"]`);
       const colMetaEl = document.querySelector(`[data-col-meta="${CSS.escape(exp.id)}"]`);
       const colBadgeEl = document.querySelector(`[data-col-badge="${CSS.escape(exp.id)}"]`);
+      const colPaidBadgeEl = document.querySelector(`[data-col-paid-badge="${CSS.escape(exp.id)}"]`);
 
       if (colTotalEl) colTotalEl.textContent = formatMoney(col.colTotalPaise, cur);
       if (colMetaEl) colMetaEl.textContent = `${col.includedCount} of ${trip.people.length} included`;
@@ -1152,14 +1270,58 @@
           colBadgeEl.innerHTML = "";
         }
       }
+      if (colPaidBadgeEl) {
+        if (col.hasPayer && col.owesPayerCount > 0) {
+          if (col.settledCount === col.owesPayerCount) {
+            colPaidBadgeEl.innerHTML = `<span class="foot-badge foot-badge-ok">&#10003; All ${col.owesPayerCount} paid back</span>`;
+          } else if (col.settledCount > 0) {
+            colPaidBadgeEl.innerHTML = `<span class="foot-badge foot-badge-info">${col.settledCount}/${col.owesPayerCount} paid &middot; ${escapeHtml(formatMoney(col.unpaidPaise, cur))} left</span>`;
+          } else {
+            colPaidBadgeEl.innerHTML = `<span class="foot-badge foot-badge-muted">0/${col.owesPayerCount} paid back</span>`;
+          }
+        } else {
+          colPaidBadgeEl.innerHTML = "";
+        }
+      }
     });
 
     trip.people.forEach((p) => {
       const shareEl = document.querySelector(`[data-row-share="${CSS.escape(p.id)}"]`);
+      const shareSubEl = document.querySelector(`[data-row-share-sub="${CSS.escape(p.id)}"]`);
       const paidEl = document.querySelector(`[data-row-paid="${CSS.escape(p.id)}"]`);
+      const paidSubEl = document.querySelector(`[data-row-paid-sub="${CSS.escape(p.id)}"]`);
       const netEl = document.querySelector(`[data-row-net="${CSS.escape(p.id)}"]`);
+      const repaid = calc.personRepaid[p.id] || 0;
+      const received = calc.personReceived[p.id] || 0;
+      const upfront = calc.personPaidUpfront[p.id] || 0;
+      const unpaidOwn = calc.personUnpaidShare[p.id] || 0;
+
       if (shareEl) shareEl.textContent = formatMoney(calc.personShares[p.id] || 0, cur);
+      if (shareSubEl) {
+        if (repaid > 0) {
+          shareSubEl.textContent = unpaidOwn === 0 ? "All paid" : `Due: ${formatMoney(unpaidOwn, cur)}`;
+          shareSubEl.className = `cell-sub-note ${unpaidOwn === 0 ? "is-settled" : ""}`;
+        } else {
+          shareSubEl.textContent = "";
+          shareSubEl.className = "cell-sub-note";
+        }
+      }
       if (paidEl) paidEl.textContent = formatMoney(calc.personPaid[p.id] || 0, cur);
+      if (paidSubEl) {
+        if (repaid > 0 && received > 0) {
+          paidSubEl.textContent = `+${formatMoney(repaid, cur)} repaid · −${formatMoney(received, cur)} rec'd`;
+          paidSubEl.className = "cell-sub-note";
+        } else if (repaid > 0) {
+          paidSubEl.textContent = `repaid ${formatMoney(repaid, cur)}`;
+          paidSubEl.className = "cell-sub-note is-settled";
+        } else if (received > 0) {
+          paidSubEl.textContent = `${formatMoney(upfront, cur)} − ${formatMoney(received, cur)} rec'd`;
+          paidSubEl.className = "cell-sub-note";
+        } else {
+          paidSubEl.textContent = "";
+          paidSubEl.className = "cell-sub-note";
+        }
+      }
       if (netEl) {
         const net = calc.personNet[p.id] || 0;
         netEl.textContent = formatMoney(net, cur, true);
@@ -1239,15 +1401,25 @@
     gridEl.innerHTML = trip.people
       .map((p) => {
         const share = calc.personShares[p.id] || 0;
-        const paid = calc.personPaid[p.id] || 0;
+        const upfront = calc.personPaidUpfront[p.id] || 0;
+        const repaid = calc.personRepaid[p.id] || 0;
+        const received = calc.personReceived[p.id] || 0;
         const net = calc.personNet[p.id] || 0;
         const netCls = net > 0 ? "net-positive" : net < 0 ? "net-negative" : "net-zero";
         const netLabel = net > 0 ? "Gets back" : net < 0 ? "Owes" : "Settled";
+        const repaidRow = repaid > 0
+          ? `<div class="person-mini-row"><span>Paid back</span><span class="net-positive">+${escapeHtml(formatMoney(repaid, cur))}</span></div>`
+          : "";
+        const recdRow = received > 0
+          ? `<div class="person-mini-row"><span>Received back</span><span>&minus;${escapeHtml(formatMoney(received, cur))}</span></div>`
+          : "";
         return `
           <div class="person-mini-card">
             <div class="person-mini-name">${escapeHtml(p.name)}</div>
             <div class="person-mini-row"><span>Share</span><span>${escapeHtml(formatMoney(share, cur))}</span></div>
-            <div class="person-mini-row"><span>Paid</span><span>${escapeHtml(formatMoney(paid, cur))}</span></div>
+            <div class="person-mini-row"><span>Bill paid</span><span>${escapeHtml(formatMoney(upfront, cur))}</span></div>
+            ${repaidRow}
+            ${recdRow}
             <div class="person-mini-row person-mini-net">
               <span>${netLabel}</span>
               <span class="${netCls}">${escapeHtml(formatMoney(Math.abs(net), cur))}</span>
@@ -1276,11 +1448,19 @@
   }
 
   let confirmCallback = null;
-  function showConfirm(title, message, okLabel, onConfirm) {
+  let confirmCancelCallback = null;
+  function runConfirmCancel() {
+    const cancelCb = confirmCancelCallback;
+    confirmCallback = null;
+    confirmCancelCallback = null;
+    if (cancelCb) cancelCb();
+  }
+  function showConfirm(title, message, okLabel, onConfirm, onCancel) {
     document.getElementById("confirmModalTitle").textContent = title;
     document.getElementById("confirmModalMessage").textContent = message;
     document.getElementById("confirmOkBtn").textContent = okLabel || "Confirm";
     confirmCallback = typeof onConfirm === "function" ? onConfirm : null;
+    confirmCancelCallback = typeof onCancel === "function" ? onCancel : null;
     openModal("confirmModal");
     setTimeout(() => document.getElementById("confirmOkBtn").focus(), 40);
   }
@@ -1379,19 +1559,28 @@
         .filter((p) => exp.included[p.id] === false)
         .map((p) => p.name);
       const exText = excludedNames.length > 0 ? ` (excl. ${excludedNames.join(", ")})` : "";
+      let paidText = "";
+      if (col.hasPayer && col.owesPayerCount > 0 && col.settledCount > 0) {
+        paidText =
+          col.settledCount === col.owesPayerCount
+            ? " — all paid back"
+            : ` — ${col.settledCount}/${col.owesPayerCount} paid back (${col.settledNames.join(", ")})`;
+      }
       lines.push(
-        `• ${exp.name}: ${formatMoney(col.colTotalPaise, cur)} [${exp.mode}, paid by ${payer}]${exText}`
+        `• ${exp.name}: ${formatMoney(col.colTotalPaise, cur)} [${exp.mode}, paid by ${payer}]${exText}${paidText}`
       );
     });
     lines.push("");
-    lines.push("*Each Person's Total Share:*");
+    lines.push("*Each Person's Summary:*");
     trip.people.forEach((p) => {
-      lines.push(
-        `• ${p.name}: ${formatMoney(calc.personShares[p.id], cur)} (Paid: ${formatMoney(
-          calc.personPaid[p.id],
-          cur
-        )})`
-      );
+      const extras = [];
+      if (calc.personPaidUpfront[p.id] > 0) extras.push(`bill ${formatMoney(calc.personPaidUpfront[p.id], cur)}`);
+      if (calc.personRepaid[p.id] > 0) extras.push(`repaid ${formatMoney(calc.personRepaid[p.id], cur)}`);
+      if (calc.personReceived[p.id] > 0) extras.push(`rec'd ${formatMoney(calc.personReceived[p.id], cur)}`);
+      const net = calc.personNet[p.id] || 0;
+      const netStr = net > 0 ? `gets back ${formatMoney(net, cur)}` : net < 0 ? `owes ${formatMoney(-net, cur)}` : "settled";
+      const extraStr = extras.length > 0 ? ` [${extras.join(", ")}]` : "";
+      lines.push(`• ${p.name}: share ${formatMoney(calc.personShares[p.id], cur)}${extraStr} → ${netStr}`);
     });
     if (calc.canSettle && calc.settlements.length > 0) {
       lines.push("");
@@ -1415,7 +1604,10 @@
       "Person",
       ...trip.expenses.map((e) => `${e.name} (${e.mode})`),
       "Total Share",
-      "Total Paid",
+      "Paid Upfront",
+      "Repaid",
+      "Received Back",
+      "Net Paid",
       "Net Balance",
     ]);
 
@@ -1428,6 +1620,9 @@
         p.name,
         ...expCells,
         fromPaise(calc.personShares[p.id] || 0).toFixed(2),
+        fromPaise(calc.personPaidUpfront[p.id] || 0).toFixed(2),
+        fromPaise(calc.personRepaid[p.id] || 0).toFixed(2),
+        fromPaise(calc.personReceived[p.id] || 0).toFixed(2),
         fromPaise(calc.personPaid[p.id] || 0).toFixed(2),
         fromPaise(calc.personNet[p.id] || 0).toFixed(2),
       ]);
@@ -1437,6 +1632,9 @@
       "Column Total",
       ...trip.expenses.map((e) => fromPaise(calc.columnResults[e.id].colTotalPaise).toFixed(2)),
       fromPaise(calc.grandTotalPaise).toFixed(2),
+      fromPaise(calc.totalPaidUpfrontPaise).toFixed(2),
+      fromPaise(calc.totalRepaidPaise).toFixed(2),
+      fromPaise(calc.totalRepaidPaise).toFixed(2),
       fromPaise(calc.totalPaidPaise).toFixed(2),
       fromPaise(calc.totalPaidPaise - calc.sumRowTotals).toFixed(2),
     ]);
@@ -1446,9 +1644,16 @@
       ...trip.expenses.map(
         (e) => trip.people.find((p) => p.id === e.paidBy)?.name || "Unassigned"
       ),
-      "",
-      "",
-      "",
+      "", "", "", "", "", "",
+    ]);
+
+    rows.push([
+      "Marked Paid Back",
+      ...trip.expenses.map((e) => {
+        const col = calc.columnResults[e.id];
+        return col.settledNames.length > 0 ? col.settledNames.join("; ") : "None";
+      }),
+      "", "", "", "", "", "",
     ]);
 
     const csv = rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
@@ -1707,14 +1912,16 @@
     // Modals close
     document.querySelectorAll("[data-close]").forEach((el) => {
       el.addEventListener("click", () => {
-        if (el.dataset.close === "confirmModal") confirmCallback = null;
-        closeModal(el.dataset.close);
+        const targetId = el.dataset.close;
+        closeModal(targetId);
+        if (targetId === "confirmModal") runConfirmCancel();
       });
     });
 
     document.getElementById("confirmOkBtn").addEventListener("click", () => {
       const cb = confirmCallback;
       confirmCallback = null;
+      confirmCancelCallback = null;
       closeModal("confirmModal");
       if (cb) cb();
     });
@@ -1732,7 +1939,7 @@
         closeModal("cloudModal");
         closeModal("confirmModal");
         closeModal("copyModal");
-        confirmCallback = null;
+        runConfirmCancel();
       }
     });
 
@@ -1758,6 +1965,8 @@
         trip.expenses.forEach((exp) => {
           exp.included[p.id] = true;
           exp.customPaise[p.id] = 0;
+          exp.settled = exp.settled && typeof exp.settled === "object" ? exp.settled : {};
+          exp.settled[p.id] = false;
         });
       });
       saveState({ immediate: true });
@@ -1792,9 +2001,11 @@
       const trip = activeTrip();
       const included = {};
       const customPaise = {};
+      const settled = {};
       trip.people.forEach((p) => {
         included[p.id] = true;
         customPaise[p.id] = 0;
+        settled[p.id] = false;
       });
       trip.expenses.push({
         id: uid("e"),
@@ -1804,6 +2015,7 @@
         paidBy,
         included,
         customPaise,
+        settled,
       });
       saveState({ immediate: true });
       closeModal("expenseModal");
@@ -1847,7 +2059,11 @@
             trip.expenses.forEach((ex) => {
               delete ex.included[personId];
               delete ex.customPaise[personId];
-              if (ex.paidBy === personId) ex.paidBy = "";
+              if (ex.settled) delete ex.settled[personId];
+              if (ex.paidBy === personId) {
+                ex.paidBy = "";
+                ex.settled = {};
+              }
             });
             saveState({ immediate: true });
             renderMatrixFull();
@@ -1909,6 +2125,37 @@
         saveState({ immediate: true });
         renderMatrixFull();
         showToast("Filled custom boxes equally");
+      } else if (action === "toggle-settled" && exp && personId) {
+        if (!exp.paidBy || exp.paidBy === personId) return;
+        exp.settled = exp.settled && typeof exp.settled === "object" ? exp.settled : {};
+        const nextVal = !(exp.settled[personId] === true);
+        exp.settled[personId] = nextVal;
+        const pName = trip.people.find((p) => p.id === personId)?.name || "Person";
+        const payerName = trip.people.find((p) => p.id === exp.paidBy)?.name || "payer";
+        saveState({ immediate: true });
+        updateCalculatedDom();
+        showToast(
+          nextVal
+            ? `${pName} marked Paid to ${payerName}`
+            : `${pName} marked Unpaid`
+        );
+      } else if (action === "mark-all-paid" && exp) {
+        if (!exp.paidBy) return;
+        exp.settled = exp.settled && typeof exp.settled === "object" ? exp.settled : {};
+        trip.people.forEach((p) => {
+          if (p.id !== exp.paidBy && exp.included[p.id] !== false) {
+            exp.settled[p.id] = true;
+          }
+        });
+        saveState({ immediate: true });
+        updateCalculatedDom();
+        showToast(`All included marked Paid on "${exp.name}"`);
+      } else if (action === "mark-all-unpaid" && exp) {
+        exp.settled = {};
+        trip.people.forEach((p) => (exp.settled[p.id] = false));
+        saveState({ immediate: true });
+        updateCalculatedDom();
+        showToast(`Reset Paid marks on "${exp.name}"`);
       }
     });
 
@@ -1924,7 +2171,40 @@
         saveState({ immediate: true });
         renderMatrixFull();
       } else if (action === "edit-payer" && exp) {
-        exp.paidBy = el.value;
+        const prevPayer = exp.paidBy;
+        const nextPayer = el.value;
+        if (nextPayer === prevPayer) return;
+        const settledCount = trip.people.filter(
+          (p) =>
+            p.id !== prevPayer &&
+            exp.included[p.id] !== false &&
+            exp.settled &&
+            exp.settled[p.id] === true
+        ).length;
+
+        if (settledCount > 0) {
+          showConfirm(
+            "Change Payer?",
+            `Changing "Paid by" resets ${settledCount} paid-back mark(s) on "${exp.name}" to Unpaid so balances stay accurate.`,
+            "Change & Reset",
+            () => {
+              exp.paidBy = nextPayer;
+              exp.settled = {};
+              trip.people.forEach((p) => (exp.settled[p.id] = false));
+              saveState({ immediate: true });
+              updateCalculatedDom();
+              showToast(`Updated payer & reset paid marks on "${exp.name}"`);
+            },
+            () => {
+              el.value = prevPayer;
+            }
+          );
+          return;
+        }
+
+        exp.paidBy = nextPayer;
+        exp.settled = {};
+        trip.people.forEach((p) => (exp.settled[p.id] = false));
         saveState({ immediate: true });
         updateCalculatedDom();
       }
